@@ -60,8 +60,7 @@
  * mtd1 others:       0x00300000-0x00500000 (blocks 24..39)
  * mtd2 parameter:    0x00500000-0x00700000 (blocks 40..55)
  * mtd3 kernel:       0x00700000-0x01700000 (blocks 56..183)
- * mtd4 ubi:          0x01700000-0x0ff00000 (blocks 184..2031) - trimmed by 1 MiB
- * mtd5 bootweb:      0x0ff00000-0x10000000 (blocks 2032..2047) - 1 MiB NEW
+ * mtd4 ubi:          0x01700000-0x10000000 (blocks 184..2047) - 233 MiB
  */
 #define MTD0_UBOOT_START_BLK	0U
 #define MTD0_UBOOT_NR_BLKS	24U		/* 3 MiB */
@@ -79,18 +78,20 @@
 #define MTD3_KERNEL_NR_BLKS	128U		/* 16 MiB */
 
 #define MTD4_UBI_START_BLK	184U		/* 0x1700000 */
-#define MTD4_UBI_NR_BLKS	1848U		/* 231 MiB = 0xe700000, blocks 184..2031 */
+#define MTD4_UBI_NR_BLKS	1864U		/* 233 MiB = 0xe900000, blocks 184..2047 */
 
+/* Historical (unused by the web recovery path; BootWeb now lives at
+ * 0x200000 in the u-boot partition, loaded by U-Boot bootcmd). */
 #define MTD5_BOOTWEB_START_BLK	2032U	/* 0x0ff00000 */
 #define MTD5_BOOTWEB_NR_BLKS	16U		/* 1 MiB = 0x100000 */
 
 #define KERNEL_MTD_IDX		3U
 #define UBI_MTD_IDX		4U
-#define BOOTWEB_MTD_IDX		5U
+#define BOOTWEB_MTD_IDX		1U
 
 #define UBI_DEFAULT_SEQ		0x5a584257U
 
-#define BOOTWEB_VERSION		"v2.1-f7615mv30"
+#define BOOTWEB_VERSION		"v2.2-f7615mv30-web"
 #define BOOTWEB_MAX_UIMAGE_SIZE	0x40000U /* 256 KiB (matches U-Boot nand read 0x40000) */
 
 /* Boot state in mtd6 */

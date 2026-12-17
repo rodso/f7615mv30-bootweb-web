@@ -2,6 +2,14 @@
 #include "hw.h"
 #include <stdarg.h>
 
+#ifdef BW_WEB_PROBE
+/* U-Boot traps FP/SIMD and zig ignores -mgeneral-regs-only: a C variadic
+ * definition spills q0-q7 in its prologue, so the webprobe build must not
+ * pull any bprintf/bsnprintf implementation into the image. */
+#define bprintf(...) ((void)0)
+#define bsnprintf(...) (0)
+#endif
+
 void *bw_memcpy(void *dst, const void *src, size_t n)
 {
 	uint8_t *d = (uint8_t *)dst;
@@ -259,6 +267,7 @@ static void bvformat(struct out_ctx *ctx, const char *fmt, va_list ap)
 	}
 }
 
+#ifndef BW_WEB_PROBE
 void bprintf(const char *fmt, ...)
 {
 	struct out_ctx ctx = { NULL, 0, 0 };
@@ -281,6 +290,7 @@ int bsnprintf(char *buf, size_t sz, const char *fmt, ...)
 	}
 	return (int)ctx.len;
 }
+#endif /* !BW_WEB_PROBE */
 
 /* ---------- GPIO & LEDs ---------- */
 #define GPIO_DIR(b)		(GPIO_BASE + ((b) * 0x40U) + 0x00U)
@@ -613,11 +623,11 @@ static int is_writable_block(uint32_t block)
 	/* U-Boot env (block 20) - writable for bootcmd management */
 	if (block >= ENV_START_BLK && block < ENV_START_BLK + ENV_NR_BLKS)
 		return 1;
-	/* BootWeb partition (blocks 2032..2047, 1 MiB) - writable */
-	if (block >= MTD5_BOOTWEB_START_BLK &&
-	    block < MTD5_BOOTWEB_START_BLK + MTD5_BOOTWEB_NR_BLKS)
+	/* kernel partition (blocks 56..183, 16 MiB) - writable for OTA */
+	if (block >= MTD3_KERNEL_START_BLK &&
+	    block < MTD3_KERNEL_START_BLK + MTD3_KERNEL_NR_BLKS)
 		return 1;
-	/* UBI partition (blocks 184..2031) - writable */
+	/* UBI partition (blocks 184..2047, 233 MiB) - writable for OTA */
 	if (block >= MTD4_UBI_START_BLK &&
 	    block < MTD4_UBI_START_BLK + MTD4_UBI_NR_BLKS)
 		return 1;
@@ -746,14 +756,13 @@ int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
 	return 0;
 }
 
-/* F7615MV30 ZWRT partition table (5 partitions + bootweb at tail) */
-static const struct mtd_info_entry g_mtd_table_f7615mv30[6] = {
+/* F7615MV30 ZWRT partition table (5 partitions, matches /proc/mtd) */
+static const struct mtd_info_entry g_mtd_table_f7615mv30[5] = {
 	{ "u-boot",         0x0000000U, 0x0300000U },  /* 3 MiB */
 	{ "others",         0x0300000U, 0x0200000U },  /* 2 MiB */
 	{ "parameter-tags", 0x0500000U, 0x0200000U },  /* 2 MiB */
 	{ "kernel",         0x0700000U, 0x1000000U },  /* 16 MiB */
-	{ "ubi",            0x1700000U, 0x0e700000U }, /* 231 MiB (trimmed) */
-	{ "bootweb",        0x0ff00000U, 0x00100000U },/* 1 MiB NEW */
+	{ "ubi",            0x1700000U, 0x0e900000U }, /* 233 MiB */
 };
 
 int hw_is_f7615mv30(void)
@@ -770,7 +779,7 @@ const char *hw_get_model_name(void)
 const struct mtd_info_entry *get_mtd_table(uint32_t *count)
 {
 	if (count)
-		*count = 6U;
+		*count = 5U;
 	return g_mtd_table_f7615mv30;
 }
 

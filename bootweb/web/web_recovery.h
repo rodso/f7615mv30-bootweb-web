@@ -141,13 +141,13 @@ void web_do_reset(void);
 void web_led_set(int red_on, int white_on);
 int web_reset_pressed(void);
 
-/* Helpers in web_flash.c */
-uint32_t web_crc32(const uint8_t *data, uint32_t len);
-uint32_t web_crc32_update(uint32_t crc, const uint8_t *data, uint32_t len);
-const struct sr74_slot_geom *web_geom_6b3(void);
+/* Helpers in web_f7615_main.c */
 int web_validate_pkg(const uint8_t *buf, uint32_t len, const struct sr74_slot_geom *g, char *msg, uint32_t msg_cap);
-int web_flash_b_slot(const uint8_t *buf, uint32_t len, const struct sr74_slot_geom *g, int dry_run, char *msg, uint32_t msg_cap);
-int web_restore_stock_a(const struct sr74_slot_geom *g, int dry_run, char *msg, uint32_t msg_cap);
+const char *web_index_page(uint32_t *len_out);
+
+/* Helpers in web_flash_f7615.c */
+int web_fw_check(const uint8_t *img, size_t len, char *msg, size_t msg_cap);
+int web_fw_flash(const uint8_t *img, size_t len, char *msg, size_t msg_cap);
 
 /* Helpers in web_net.c */
 void web_net_init(struct web_runtime *rt);

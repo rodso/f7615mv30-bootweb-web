@@ -72,6 +72,7 @@ static volatile uint32_t g_hook_frames;  /* debug: frames delivered via NetRecei
 static volatile uint32_t g_arp_frames;   /* debug: ARP frames seen */
 static volatile uint32_t *g_net_state;   /* U-Boot net_state; set SUCCESS to leave net_loop */
 static volatile int g_quiet;             /* silence puts inside net_loop RX callback (not reentrant) */
+static volatile int g_wdt_on;            /* 1 = WDT0 armed, feed on RX */
 static volatile uint32_t g_loop_returns;  /* diag: how many times net_loop() returned */
 
 /* ---- small libc ---- */
@@ -110,12 +111,14 @@ static void wdt_arm(void)
     mmio_w32(ZX_WDT_BASE + 0x08U, ZX_WDT_KEY | WDT_LOAD_COUNT);
     wdt_feed();
     mmio_w32(ZX_WDT_BASE + 0x1cU, ZX_WDT_KEY | 0x1U);
+    g_wdt_on = 1;
 }
 
 static void wdt_stop(void)
 {
     /* Writing KEY to LOCK disables the watchdog (kernel zx279133_wdt_stop). */
     mmio_w32(ZX_WDT_BASE + 0x1cU, ZX_WDT_KEY);
+    g_wdt_on = 0;
 }
 
 static void dbg_arp(const uint8_t *pkt, uint32_t len) {
@@ -197,24 +200,69 @@ int web_eth_tx(const uint8_t *frame, uint32_t len) {
     return (int)ub_call2(g_base + UB_ETH_SEND, (uint64_t)(uintptr_t)g_tx_frame, (uint64_t)len);
 }
 
-/* Minimal package validation for stage 1: legacy uImage / FIT magic + sane size. */
-const struct sr74_slot_geom *web_geom_6b3(void) { return (const struct sr74_slot_geom *)0; }
-
+/* Validate an OpenWrt sysupgrade.bin (tar: FIT kernel + SquashFS root).
+ * Multipart/form-data uploads are unwrapped by web_flash_f7615.c. */
 int web_validate_pkg(const uint8_t *buf, uint32_t len, const struct sr74_slot_geom *g,
                      char *msg, uint32_t msg_cap) {
     (void)g;
-    uint32_t magic;
-    if (len < 64) {
-        if (msg && msg_cap) { const char *s="file too small"; cp((uint8_t*)msg,(const uint8_t*)s,15); msg[15]=0; }
-        return -1;
+    return web_fw_check(buf, (size_t)len, msg, (size_t)msg_cap);
+}
+
+/* Small self-contained recovery page with live flash result. */
+static char g_index_page[3072];
+
+static void page_add(uint32_t *pos, const char *s) {
+    while (*s && *pos + 1 < sizeof(g_index_page)) {
+        g_index_page[*pos] = *s++;
+        (*pos)++;
     }
-    magic = ((uint32_t)buf[0]<<24)|((uint32_t)buf[1]<<16)|((uint32_t)buf[2]<<8)|buf[3];
-    if (magic != 0x27051956u) { /* not a legacy uImage */
-        if (msg && msg_cap) { const char *s="not a uImage (bad magic)"; uint32_t i; for(i=0;s[i]&&i+1<msg_cap;i++)msg[i]=s[i]; msg[i]=0; }
-        return -1;
+    g_index_page[*pos] = 0;
+}
+
+const char *web_index_page(uint32_t *len_out) {
+    const char *status;
+    const char *color = "#94a3b8";
+    uint32_t pos = 0;
+
+    if (g_rt.last_result > 0) {
+        status = g_rt.status_msg;
+        color = "#4ade80";
+    } else if (g_rt.last_result < 0) {
+        status = g_rt.status_msg;
+        color = "#f87171";
+    } else {
+        status = "等待上传固件（OpenWrt sysupgrade.bin）";
     }
-    if (msg && msg_cap) { const char *s="uImage OK"; uint32_t i; for(i=0;s[i]&&i+1<msg_cap;i++)msg[i]=s[i]; msg[i]=0; }
-    return 0;
+    if (!status || !status[0])
+        status = "(empty)";
+
+    g_index_page[0] = 0;
+    page_add(&pos, "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>F7615MV30 BootWeb</title>"
+        "<style>body{font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:24px}"
+        "h1{color:#38bdf8}.card{background:#1e293b;padding:20px;border-radius:12px;max-width:640px}"
+        "button,input{font-size:16px;padding:8px 14px;margin:8px 0}"
+        ".st{font-weight:bold;word-break:break-all;color:");
+    page_add(&pos, color);
+    page_add(&pos, "}</style></head><body>"
+        "<div class='card'><h1>F7615MV30 BootWeb</h1>"
+        "<p>U-Boot 网络栈 Web 恢复台（192.168.0.250，DHCP 关）。</p>"
+        "<p class='st'>状态：");
+    page_add(&pos, status);
+    page_add(&pos, "</p>"
+        "<form method='POST' action='/upload' enctype='multipart/form-data'>"
+        "<input type='file' name='fw' accept='.bin'><br>"
+        "<button type='submit'>上传并刷写 sysupgrade.bin</button></form>"
+        "<form method='POST' action='/reboot'>"
+        "<button type='submit'>Reboot（启动当前固件）</button></form>"
+        "<p>刷写目标：kernel 分区 16 MiB @0x700000（FIT） + ubi 分区 233 MiB @0x1700000"
+        "（合成 rootfs + rootfs_data）。刷写约 1~2 分钟，期间请勿断电；完成后刷新本页查看结果。</p>"
+        "</div></body></html>");
+
+    if (len_out)
+        *len_out = pos;
+    return g_index_page;
 }
 
 /* ---- hook NetReceive ---- */
@@ -223,7 +271,7 @@ void web_packet_hook(uint8_t *pkt, uint32_t len) {   /* non-static: called from 
     /* Self-healing: every received frame proves the RX path is alive. Feed
      * WDT0 here. If the CPU wedges (no callback), the dog fires and reboots
      * the SoC back into this recovery console -- no human power-cycle. */
-    wdt_feed();
+    if (g_wdt_on) wdt_feed();
     g_hook_frames++;
     if ((g_hook_frames & 0x3ffu) == 0u) web_puts("[WEB] hb\n"); /* ~every 1024 frames: RX path alive */
     if (len >= 14 && ((uint16_t)((pkt[12] << 8) | pkt[13])) == 0x0806)
@@ -232,7 +280,8 @@ void web_packet_hook(uint8_t *pkt, uint32_t len) {   /* non-static: called from 
     /* Drive TCP timers from every received frame (we are inside net_loop,
      * so there is no external main-loop tick). */
     /* (tick disabled while diagnosing: it only tears conn down after 15s idle) */
-    if (g_rt.pending_action == WEB_ACT_REBOOT && g_net_state)
+    if ((g_rt.pending_action == WEB_ACT_REBOOT ||
+         g_rt.pending_action == WEB_ACT_FLASH_B) && g_net_state)
         *g_net_state = NETLOOP_SUCCESS; /* make net_loop() return */
 }
 
@@ -279,6 +328,8 @@ int f7615_web_recovery_entry(void)
     g_rt.upload_len = 0;
     g_rt.pending_action = WEB_ACT_NONE;
     g_rt.dry_run = 0;
+    g_rt.last_result = 0;
+    g_rt.status_msg[0] = 0;
     web_net_init(&g_rt);
 
     /* Enter U-Boot's own net_loop() with an invalid protocol value. Per
@@ -318,8 +369,35 @@ int f7615_web_recovery_entry(void)
         web_puts(" - re-entering\n");
 
         /* If reboot was requested, the hook set net_state=SUCCESS;
-         * leave for real so the installer can proceed. */
+         * leave for real so U-Boot bootcmd can continue to the kernel. */
         if (g_rt.pending_action == WEB_ACT_REBOOT) break;
+
+        /* Firmware upload validated: flash it now (outside net_loop).
+         * Disable the WDT for the whole erase/write; keep it stopped after
+         * the flash so the result page stays reachable until the user clicks
+         * Reboot (no 30s reset can wipe the status message). */
+        if (g_rt.pending_action == WEB_ACT_FLASH_B) {
+            char fmsg[240];
+            int rc;
+
+            fmsg[0] = 0;
+            web_puts("[WEB] firmware upload validated -> flashing NAND...\n");
+            wdt_stop();
+            rc = web_fw_flash(g_rt.upload_buf, g_rt.upload_len, fmsg, sizeof(fmsg));
+            g_rt.last_result = (rc == 0) ? 1 : -1;
+            {
+                uint32_t i = 0;
+                while (fmsg[i] && i + 1 < sizeof(g_rt.status_msg)) {
+                    g_rt.status_msg[i] = fmsg[i];
+                    i++;
+                }
+                g_rt.status_msg[i] = 0;
+            }
+            g_rt.upload_len = 0;
+            g_rt.pending_action = WEB_ACT_NONE;
+            web_puts(rc == 0 ? "[WEB] flash OK\n" : "[WEB] flash FAILED\n");
+            /* Loop continues: re-enter net_loop() to serve the result page. */
+        }
     }
 
     g_quiet = 0;

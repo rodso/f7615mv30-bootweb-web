@@ -1,7 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #include "hw.h"
 
-static uint32_t g_bootm_magic_once = 0x4f4e4345U; /* in .data, reloaded once per bootm */
+/* U-Boot bootm re-copies the standalone payload for each of its two entry
+ * invocations (FAKE_GO then GO), so .data inside the image is reset every
+ * time and cannot hold an "already ran" flag. Keep the flag in low DDR
+ * scratch outside the image instead. It is written only when the web server
+ * returns (user clicked Reboot) and cleared by the second invocation. */
+#define BW_ONCE_SCRATCH_ADDR	0x8df00100UL
+#define BW_ONCE_RETURNED_MAGIC	0x42574f4eU	/* "BWON" */
 
 int bootweb_main(int argc, char *const argv[])
 {
@@ -33,13 +39,18 @@ int bootweb_main(int argc, char *const argv[])
 #endif
 #ifdef BW_WEB_PROBE
 	extern int f7615_web_recovery_entry(void);
-	return f7615_web_recovery_entry();
-#endif
-
-	/* U-Boot 2016.01 bootm calls standalone ep twice (FAKE_GO then GO) */
-	if (g_bootm_magic_once != 0x4f4e4345U)
+	if (mmio_r32(BW_ONCE_SCRATCH_ADDR) == BW_ONCE_RETURNED_MAGIC) {
+		mmio_w32(BW_ONCE_SCRATCH_ADDR, 0U);
+		dcache_clean_range((void *)BW_ONCE_SCRATCH_ADDR, 64U);
 		return 0;
-	g_bootm_magic_once = 0U;
+	}
+	{
+		int rc = f7615_web_recovery_entry();
+		mmio_w32(BW_ONCE_SCRATCH_ADDR, BW_ONCE_RETURNED_MAGIC);
+		dcache_clean_range((void *)BW_ONCE_SCRATCH_ADDR, 64U);
+		return rc;
+	}
+#endif
 
 	timer_init();
 	gpio_init();

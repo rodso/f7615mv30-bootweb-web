@@ -43,6 +43,7 @@ $flags = @("cc","-target","aarch64-freestanding-none","-std=c11","-Os","-ffreest
   (Join-Path $root "start.S"), (Join-Path $root "main.c"),
   (Join-Path $root "hw.c"), (Join-Path $root "ubi_flash.c"),
   (Join-Path $root "web\web_f7615_main.c"), (Join-Path $root "web\web_net.c"),
+  (Join-Path $root "web\web_flash_f7615.c"),
   "-o", $elf)
 if ($DhcpServer) { $flags += "-DWEB_ENABLE_DHCP_SERVER" }
 

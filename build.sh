@@ -36,6 +36,7 @@ FLAGS=(
   -T "$BW/bootweb.ld"
   "$BW/start.S" "$BW/main.c" "$BW/hw.c" "$BW/ubi_flash.c"
   "$BW/web/web_f7615_main.c" "$BW/web/web_net.c"
+  "$BW/web/web_flash_f7615.c"
   -o "$ELF"
 )
 if [[ "${1:-}" == "--dhcp-server" ]]; then

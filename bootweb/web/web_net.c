@@ -1,5 +1,4 @@
 #include "web_recovery.h"
-#include "web_html.h"
 
 static void n_cp(uint8_t *d, const uint8_t *s, uint32_t n) { while (n--) *d++ = *s++; }
 static void n_zero(uint8_t *d, uint32_t n) { while (n--) *d++ = 0; }
@@ -286,47 +285,43 @@ static uint32_t parse_content_length(const uint8_t *h, uint32_t n) {
 
 static void finish_http_request(struct web_runtime *rt) {
     if (conn.method == 1) {
+        uint32_t plen = 0;
+        const char *page = web_index_page(&plen);
         web_puts("[WEB] HTTP GET / -> 200 OK\n");
         start_http_response(rt, "200 OK", "text/html; charset=utf-8",
-                            (const uint8_t *)WEB_INDEX_HTML, (uint32_t)(sizeof(WEB_INDEX_HTML) - 1));
+                            (const uint8_t *)page, plen);
     } else if (conn.method == 2) {
         web_puts("[WEB] HTTP POST /upload received, validating...\n");
         rt->upload_len = conn.body_rcvd;
-        const struct sr74_slot_geom *g = web_geom_6b3();
-        int rc = web_validate_pkg(rt->upload_buf, rt->upload_len, g, conn.dyn_body, sizeof(conn.dyn_body));
+        int rc = web_validate_pkg(rt->upload_buf, rt->upload_len, 0,
+                                  conn.dyn_body, sizeof(conn.dyn_body));
         if (rc == 0) {
             rt->pending_action = WEB_ACT_FLASH_B;
-            const char *ok_msg = rt->dry_run
-                ? "DRY-RUN 校验 100% 通过！(当前为只读验收模式，未写入闪存)"
-                : "固件 SHA256/CRC32 全量校验通过！正在写入 B 槽闪存，请勿断电，约 20 秒后自动重启...";
+            rt->last_result = 0;
+            rt->status_msg[0] = 0;
+            const char *ok_msg =
+                "校验通过，正在刷写 kernel + ubi 分区（约 1~2 分钟），请勿断电；完成后刷新本页查看结果。";
             start_http_response(rt, "200 OK", "text/plain; charset=utf-8",
                                 (const uint8_t *)ok_msg, n_strlen(ok_msg));
         } else {
+            uint32_t k = 0;
+            while (conn.dyn_body[k] && k + 1 < sizeof(rt->status_msg)) {
+                rt->status_msg[k] = conn.dyn_body[k];
+                k++;
+            }
+            rt->status_msg[k] = 0;
+            rt->last_result = -1;
             start_http_response(rt, "400 Bad Request", "text/plain; charset=utf-8",
                                 (const uint8_t *)conn.dyn_body, n_strlen(conn.dyn_body));
         }
-    } else if (conn.method == 3) {
-        rt->pending_action = WEB_ACT_RESTORE_STOCK;
-        const char *m = rt->dry_run
-            ? "DRY-RUN: 已收到彻底卸载恢复原厂请求 (只读模式未擦除闪存)"
-            : "正在清除环境变量、擦除 B 槽校验头并重启回纯原厂 A 槽，请等待 30 秒...";
-        start_http_response(rt, "200 OK", "text/plain; charset=utf-8", (const uint8_t *)m, n_strlen(m));
     } else if (conn.method == 4) {
         rt->pending_action = WEB_ACT_REBOOT;
-        const char *m = "正在重启路由器...";
+        const char *m = "正在退出恢复台，回到 U-Boot 启动流程...";
         start_http_response(rt, "200 OK", "text/plain; charset=utf-8", (const uint8_t *)m, n_strlen(m));
-    } else if (conn.method == 5) {
-        rt->pending_action = WEB_ACT_BOOT_STOCK_KEEP;
-        const char *m = rt->dry_run
-            ? "DRY-RUN: 已收到切换启动原厂 A 槽请求 (保留 Web U-Boot)"
-            : "已设置为启动原厂 A 槽（保留不死 Web U-Boot），正在保存并重启... 以后随时断电按住 Reset 上电仍可回到本页！";
-        start_http_response(rt, "200 OK", "text/plain; charset=utf-8", (const uint8_t *)m, n_strlen(m));
-    } else if (conn.method == 6) {
-        rt->pending_action = WEB_ACT_BOOT_OPENWRT;
-        const char *m = rt->dry_run
-            ? "DRY-RUN: 已收到切换启动 B 槽 ImmortalWrt 请求"
-            : "已设置为启动 B 槽 ImmortalWrt，正在保存并重启...";
-        start_http_response(rt, "200 OK", "text/plain; charset=utf-8", (const uint8_t *)m, n_strlen(m));
+    } else if (conn.method == 3 || conn.method == 5 || conn.method == 6) {
+        const char *m = "本版本仅支持上传 sysupgrade.bin 刷写与 Reboot，不支持该操作。";
+        start_http_response(rt, "501 Not Implemented", "text/plain; charset=utf-8",
+                            (const uint8_t *)m, n_strlen(m));
     } else {
         const char *m = "404 Not Found";
         start_http_response(rt, "404 Not Found", "text/plain", (const uint8_t *)m, n_strlen(m));
