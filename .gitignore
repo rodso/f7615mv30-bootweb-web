@@ -1,0 +1,5 @@
+dist/
+*.elf
+*.o
+__pycache__/
+*.pyc
