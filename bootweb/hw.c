@@ -322,12 +322,13 @@ int gpio_get(uint32_t pin)
 
 int recovery_button_pressed(void)
 {
+	/* GPIO_BTN_RESET is 0x00, so return non-zero global pin numbers
+	 * (512 / 542) instead of the raw bank<<4|pin encoding; otherwise
+	 * Reset is indistinguishable from "no button pressed". */
 	if (gpio_get(GPIO_BTN_RESET) == 0)
-		return GPIO_BTN_RESET;
+		return 512;
 	if (gpio_get(GPIO_BTN_WLAN) == 0)
-		return GPIO_BTN_WLAN;
-	if (gpio_get(GPIO_BTN_LED) == 0)
-		return GPIO_BTN_LED;
+		return 542;
 	return 0;
 }
 

@@ -15,7 +15,9 @@ LAN side assumed 192.168.0.205 / 255.255.255.0
 
 | Item | Status |
 |---|---|
-| Boot from NAND `0x200000` via `bootm`, banner + `[WEB] ... ready` | ✅ verified on hardware |
+| Normal boot: no button held → returns to `bootcmd` → boots Linux directly | ✅ verified on hardware (2026-12-18) |
+| Recovery entry: hold Reset (gpio0.0) or WPS (gpio1.14) low at power-on → Web console | ✅ implemented with 50 ms debounce |
+| Boot from NAND `0x200000` via `bootm`, banner + `[WEB] ... ready` (recovery mode) | ✅ verified on hardware |
 | `GET /` → `HTTP/1.1 200 OK`, status/upload/Reboot page | ✅ verified on hardware |
 | `POST /upload` (multipart `fw`) → validate tar / FIT / SquashFS, flash kernel + UBI, read-back verify | ✅ verified on hardware (2026-12-17) |
 | `POST /reboot` → exit `net_loop`, hand back to U-Boot `bootcmd`, boot flashed OpenWrt | ✅ verified on hardware (2026-12-17) |
@@ -41,12 +43,13 @@ NAND blocks below 20 (U-Boot/bootenv/state) are always refused, so BootWeb canno
 ## How it works
 
 1. `bootm` starts the standalone ELF at `0x8f000000` (load = entry = `0x8f000000`, legacy uImage, name `F7615MV30 BootWeb`).
-2. `f7615_web_recovery_entry()` reads U-Boot's `gd` (x18) → relocated base `g_base`, then patches `net_process_received_packet` (`g_base + 0x6c790`) in place:
+2. `f7615_web_recovery_entry()` initializes the timer/GPIO and checks the buttons. **Default is normal boot**: if neither Reset (`gpio0.0`) nor WPS (`gpio1.14`) is held low for 50 ms, it returns `0` immediately so U-Boot `bootcmd` continues straight to the kernel with no delay. Holding either button at power-on enters the recovery console.
+3. In recovery mode, it reads U-Boot's `gd` (x18) → relocated base `g_base`, then patches `net_process_received_packet` (`g_base + 0x6c790`) in place:
    `ldr x16, #8; br x16` + pointer to `ub_rx_hook_trampoline` → `web_packet_hook`.
-3. It calls U-Boot `net_loop(99)` (invalid protocol). U-Boot does its own `net_init`/`eth_init` and pumps `eth_rx`; every received frame lands in `web_packet_hook` → the small TCP/IP stack (`bootweb/web/web_net.c`, derived from the SR7410 web recovery code) answers ARP / ICMP echo / TCP port 80.
-4. `net_loop()` is not an infinite loop on this U-Boot build — when `eth_rx` reports nothing it calls `eth_init()` and returns. The entry loop simply re-enters `net_loop()` forever until `POST /reboot` sets `net_state = NETLOOP_SUCCESS`.
-5. A 30 s hardware watchdog (`WDT0`, `0x14f09000`) is armed; every received frame feeds it. If the CPU wedges (no RX), the SoC self-resets into the recovery console again — no power cycle needed. The watchdog is stopped before handing control back to U-Boot and stays off after a firmware flash.
-6. `POST /reboot` returns from the standalone entry. U-Boot calls a standalone image entry twice (`FAKE_GO` then `GO`) and **re-copies the uImage payload between calls**, so a flag in `.data` is reset. The "already returned" flag is therefore kept in DDR scratch `0x8df00100` (outside the image): the second call sees `BWON`, clears it and returns `0`, letting `bootcmd` continue to the kernel FIT. Verified on hardware: after Reboot the device boots the flashed OpenWrt (ZWRT r0-e411384, `192.168.0.250`, DHCP off).
+4. It calls U-Boot `net_loop(99)` (invalid protocol). U-Boot does its own `net_init`/`eth_init` and pumps `eth_rx`; every received frame lands in `web_packet_hook` → the small TCP/IP stack (`bootweb/web/web_net.c`, derived from the SR7410 web recovery code) answers ARP / ICMP echo / TCP port 80.
+5. `net_loop()` is not an infinite loop on this U-Boot build — when `eth_rx` reports nothing it calls `eth_init()` and returns. The recovery loop simply re-enters `net_loop()` until `POST /reboot` sets `net_state = NETLOOP_SUCCESS`.
+6. A 30 s hardware watchdog (`WDT0`, `0x14f09000`) is armed in recovery mode; every received frame feeds it. If the CPU wedges (no RX), the SoC self-resets into U-Boot again — no power cycle needed. The watchdog is stopped before handing control back to U-Boot and stays off after a firmware flash.
+7. `POST /reboot` returns from the standalone entry. U-Boot calls a standalone image entry twice (`FAKE_GO` then `GO`) and **re-copies the uImage payload between calls**, so a flag in `.data` is reset. The "already returned" flag is therefore kept in DDR scratch `0x8df00100` (outside the image): the second call sees `BWON`, clears it and returns `0`, letting `bootcmd` continue to the kernel FIT. Verified on hardware: after Reboot the device boots the flashed OpenWrt (ZWRT r0-e411384, `192.168.0.250`, DHCP off), and normal power-on with no button now boots Linux directly with the same mechanism.
 
 ### Why the naive build hung after the first TCP SYN (root cause)
 
@@ -89,7 +92,7 @@ pwsh -File build.ps1 -Zig C:\zig\zig.exe -Python C:\Python313\python.exe
 ```
 
 Output: `dist/webprobe.uImage`
-(`payload` 25150 B, total 25214 B, dcrc `0xed60ca53`, sha256 `b335a9fc672d2c7f5c7e4190ec93dcffdf4c6d34fffc11e519cc8dcb999d0a5e` with the checked-in sources, DHCP off).
+(`payload` 25374 B, total 25438 B, dcrc `0x3cf235e8`, sha256 `f6523f3892ee32c764a60dcdb14ea46d27042e0fbbd6c58e9cd9812e2e44970c` with the checked-in sources, DHCP off).
 Build is deterministic — the same source + zig 0.14.1 reproduces the same sha256.
 
 Sanity checks run during build:
@@ -110,9 +113,9 @@ setenv ipaddr 192.168.0.250
 setenv serverip 192.168.0.205
 tftp 0x8f000000 webprobe.uImage
 nand erase 0x200000 0x20000
-nand write 0x8f000000 0x200000 0x6800          # 26624 B, page-aligned >= 25214
+nand write 0x8f000000 0x200000 0x6800          # 26624 B, page-aligned >= 25438
 nand read 0x90000000 0x200000 0x6800
-cmp.b 0x8f000000 0x90000000 0x627e             # 25214 exact bytes
+cmp.b 0x8f000000 0x90000000 0x635e             # 25438 exact bytes
 reset
 ```
 
@@ -120,10 +123,10 @@ reset
 
 ```sh
 wget -q http://192.168.0.205:8000/webprobe.uImage -O /tmp/wp.uImage
-sha256sum /tmp/wp.uImage                       # b335a9fc672d2c7f5c7e4190ec93dcffdf4c6d34fffc11e519cc8dcb999d0a5e
+sha256sum /tmp/wp.uImage                       # f6523f3892ee32c764a60dcdb14ea46d27042e0fbbd6c58e9cd9812e2e44970c
 flash_erase /dev/mtd0 0x200000 1
 nandwrite -s 0x200000 -p /dev/mtd0 /tmp/wp.uImage
-dd if=/dev/mtd0 bs=2048 skip=1024 count=13 2>/dev/null | head -c 25214 | sha256sum
+dd if=/dev/mtd0 bs=2048 skip=1024 count=13 2>/dev/null | head -c 25438 | sha256sum
 sync
 ```
 
@@ -133,7 +136,7 @@ Boot chain expected on the device (`bootcmd`):
 nand read 0x8f000000 0x200000 0x40000; bootm 0x8f000000; ping 192.168.1.100; mtd read kernel 0x88000000; bootm 0x88000000#config-1
 ```
 
-i.e. every boot enters web recovery first. `POST /reboot` (the page's *Reboot* button) leaves the hook and lets `bootcmd` continue into OpenWrt/Linux. If you want Linux to boot directly, flip the env.
+`bootcmd` still invokes BootWeb first, but **normal power-on now returns immediately** (no button held) and continues straight to the kernel — no `Reboot` click needed. Hold **Reset** or **WPS** during power-on to enter the Web recovery console; there, `POST /reboot` exits the hook and continues the same `bootcmd` chain into OpenWrt/Linux. No U-Boot env change is required. If you prefer BootWeb to be completely absent from the normal path, remove `bootm 0x8f000000` from `bootcmd` and invoke it only from a recovery branch.
 
 ---
 

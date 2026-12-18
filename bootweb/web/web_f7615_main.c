@@ -13,6 +13,7 @@
  */
 #include <stdint.h>
 #include <stddef.h>
+#include "../hw.h"
 #include "web_recovery.h"
 
 /* ---- U-Boot native offsets (F7615MV30, U-Boot 2021.01, from runtime dump) ---- */
@@ -86,8 +87,6 @@ extern uint64_t ub_call1(uint64_t fn, uint64_t a0);
 extern uint64_t ub_call2(uint64_t fn, uint64_t a0, uint64_t a1);
 extern void ub_rx_hook_trampoline(void);
 static uint64_t get_gd(void) { return _uboot_ctx[12]; }
-static inline uint32_t mmio_r32(uintptr_t a) { return *(volatile uint32_t *)(uintptr_t)a; }
-static inline void mmio_w32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)(uintptr_t)a = v; }
 
 /* ---- WDT0 self-healing ---- */
 static void wdt_feed(void)
@@ -248,6 +247,7 @@ const char *web_index_page(uint32_t *len_out) {
     page_add(&pos, "}</style></head><body>"
         "<div class='card'><h1>F7615MV30 BootWeb</h1>"
         "<p>U-Boot 网络栈 Web 恢复台（192.168.0.250，DHCP 关）。</p>"
+        "<p>进入方式：开机时按住 Reset 或 WPS 键不放。</p>"
         "<p class='st'>状态：");
     page_add(&pos, status);
     page_add(&pos, "</p>"
@@ -303,6 +303,25 @@ static void unhook_packet_rx(void) {
     g_hooked = 0;
 }
 
+/* Recovery entry is opt-in: on a normal power-on return immediately so
+ * U-Boot bootcmd continues straight to the kernel. Hold Reset (gpio0.0) or
+ * WPS (gpio1.14) low for 50 ms at power-on to enter the web console. */
+static int recovery_button_held(void)
+{
+    int i;
+    timer_init();
+    gpio_init();
+
+    if (gpio_get(GPIO_BTN_RESET) != 0 && gpio_get(GPIO_BTN_WLAN) != 0)
+        return 0;
+    for (i = 0; i < 5; i++) {
+        mdelay(10);
+        if (gpio_get(GPIO_BTN_RESET) != 0 && gpio_get(GPIO_BTN_WLAN) != 0)
+            return 0;
+    }
+    return 1;
+}
+
 /* ---- entry point ---- */
 int f7615_web_recovery_entry(void)
 {
@@ -311,6 +330,11 @@ int f7615_web_recovery_entry(void)
     if (g < 0x80000000ull || g >= 0xc0000000ull) return -1;
     g_base = *(volatile uint64_t *)(uintptr_t)(g + 0x70);
     if (g_base < 0x80000000ull || g_base >= 0xc0000000ull) return -1;
+
+    if (!recovery_button_held()) {
+        web_puts("[WEB] normal boot (hold Reset/WPS at power-on for recovery)\n");
+        return 0;
+    }
 
     web_puts("\n========================================\n");
     web_puts(" F7615MV30 Web Recovery (U-Boot net stack)\n");
