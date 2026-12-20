@@ -1,4 +1,17 @@
+/* SPDX-License-Identifier: GPL-2.0
+ * F7615MV30 BootWeb: pure-C ARP/ICMP/TCP/HTTP stack on U-Boot's RX hook.
+ *
+ * Endpoints (aligned with ZTE-BootWeb):
+ *   GET  /                        full console page (web_html.h)
+ *   GET  /api/info                JSON: model, version, firmware/UBI state, partitions
+ *   GET  /api/backup?mtd=N        streaming raw partition backup (mtd0..mtd4)
+ *   POST /api/flash | /upload     OpenWrt sysupgrade.bin -> kernel + ubi
+ *   POST /api/update_bootweb      webprobe.uImage -> NAND 0x200000
+ *   POST /api/restore_mtd?mtd=N   raw backup -> mtd1 / mtd2 / mtd3
+ *   POST /api/reboot | /reboot    leave recovery console, boot firmware
+ */
 #include "web_recovery.h"
+#include "web_html.h"
 
 static void n_cp(uint8_t *d, const uint8_t *s, uint32_t n) { while (n--) *d++ = *s++; }
 static void n_zero(uint8_t *d, uint32_t n) { while (n--) *d++ = 0; }
@@ -7,7 +20,7 @@ static uint32_t n_strlen(const char *s) { uint32_t n = 0; while (s[n]) n++; retu
 
 static uint16_t be16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
 static uint32_t be32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
-static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v & 0xff); }
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
 
 static uint32_t sum16(const uint8_t *p, uint32_t n) {
@@ -28,12 +41,27 @@ static uint16_t finish_sum(uint32_t s) {
 #define TCP_PSH 0x08u
 #define TCP_ACK 0x10u
 
+/* TX window: 2 segments in flight (2720 B < 4 KiB NIC RX ring advert window). */
+#define TX_CHUNK 1360u
+#define TX_WIN   2720u
+
 enum tcp_st {
     TCP_CLOSED = 0,
     TCP_SYN_RCVD,
     TCP_ESTAB,
     TCP_SENDING,
     TCP_FIN_WAIT,
+};
+
+enum http_route {
+    HR_404 = 0,
+    HR_INDEX,
+    HR_INFO,
+    HR_BACKUP,
+    HR_FLASH,
+    HR_UPDATE_BOOTWEB,
+    HR_RESTORE_MTD,
+    HR_REBOOT,
 };
 
 struct tcp_conn {
@@ -44,6 +72,7 @@ struct tcp_conn {
     uint32_t rcv_nxt;
     uint32_t snd_nxt;
     uint32_t snd_una;
+    uint32_t dup_acks;
     uint32_t last_rx_ms;
     uint32_t last_tx_ms;
 
@@ -51,17 +80,20 @@ struct tcp_conn {
     uint8_t  hdr_buf[1536];
     uint32_t hdr_len;
     int      hdr_done;
-    int      method; /* 1=GET /, 2=POST /upload, 3=POST /restore, 4=POST /reboot, 9=404 */
+    int      route;          /* enum http_route */
+    int      req_mtd;
+    int      upload_route;   /* POST body lands in rt->upload_buf */
+    uint32_t upload_cap;
     uint32_t content_len;
     uint32_t body_rcvd;
 
     /* HTTP response streaming */
-    const uint8_t *resp_hdr;
     uint32_t resp_hdr_len;
+    uint32_t resp_base_seq;
     const uint8_t *resp_body;
     uint32_t resp_body_len;
-    uint32_t resp_sent;
-    char     dyn_hdr[256];
+    int      resp_bkp_mtd;   /* >= 0: body streamed from NAND backup */
+    char     dyn_hdr[352];
     char     dyn_body[320];
 };
 
@@ -72,6 +104,19 @@ static uint32_t iss_seq = 0x51740001u;
 void web_net_init(struct web_runtime *rt) {
     (void)rt;
     n_zero((uint8_t *)&conn, (uint32_t)sizeof(conn));
+    conn.resp_bkp_mtd = -1;
+}
+
+int web_net_active(void) {
+    return conn.st != TCP_CLOSED;
+}
+
+static void conn_release(void) {
+    if (conn.resp_bkp_mtd >= 0) {
+        conn.resp_bkp_mtd = -1;
+        web_wdt_resume();
+    }
+    conn.st = TCP_CLOSED;
 }
 
 /* ---- ARP ---- */
@@ -85,7 +130,7 @@ static void send_arp_reply(struct web_runtime *rt, const uint8_t *f) {
     web_eth_tx(r, sizeof(r));
 }
 
-/* ---- ICMP Echo Reply (so ping 192.168.5.1 works!) ---- */
+/* ---- ICMP Echo Reply (so ping 192.168.0.250 works!) ---- */
 static void handle_icmp(struct web_runtime *rt, const uint8_t *f, uint32_t len, uint32_t ihl) {
     if (len < 14 + ihl + 8) return;
     const uint8_t *ic = f + 14 + ihl;
@@ -197,77 +242,121 @@ static void send_tcp(struct web_runtime *rt, uint8_t flags, uint32_t seq, uint32
     conn.last_tx_ms = web_now_ms();
 }
 
-static uint32_t build_http_hdr(char *dst, const char *status, const char *ctype, uint32_t body_len) {
-    char num[16];
-    uint32_t v = body_len, ni = 0;
-    if (!v) num[ni++] = '0';
-    else {
-        char tmp[16]; uint32_t ti = 0;
-        while (v) { tmp[ti++] = (char)('0' + (v % 10)); v /= 10; }
-        while (ti) num[ni++] = tmp[--ti];
-    }
-    num[ni] = 0;
-    const char *parts[7] = {
-        "HTTP/1.1 ", status, "\r\nContent-Type: ", ctype,
-        "\r\nContent-Length: ", num, "\r\nConnection: close\r\n\r\n"
-    };
+/* ---- HTTP response header builder ---- */
+static void hdr_append(char *dst, uint32_t cap, uint32_t *pos, const char *s) {
+    while (*s && *pos + 1 < cap) dst[(*pos)++] = *s++;
+    dst[*pos] = 0;
+}
+
+static void hdr_u32(char *dst, uint32_t cap, uint32_t *pos, uint32_t v) {
+    char t[12];
+    int n = 0;
+    if (!v) t[n++] = '0';
+    else { while (v) { t[n++] = (char)('0' + (v % 10u)); v /= 10u; } }
+    while (n > 0) { char c = t[--n]; char one[2] = { c, 0 }; hdr_append(dst, cap, pos, one); }
+}
+
+static uint32_t build_http_hdr(char *dst, uint32_t cap, const char *status, const char *ctype,
+                               const char *extra, uint32_t body_len) {
     uint32_t pos = 0;
-    for (int p = 0; p < 7; p++) {
-        const char *s = parts[p];
-        while (*s && pos < 250) dst[pos++] = *s++;
-    }
-    dst[pos] = 0;
+    hdr_append(dst, cap, &pos, "HTTP/1.1 ");
+    hdr_append(dst, cap, &pos, status);
+    hdr_append(dst, cap, &pos, "\r\nContent-Type: ");
+    hdr_append(dst, cap, &pos, ctype);
+    hdr_append(dst, cap, &pos, "\r\nContent-Length: ");
+    hdr_u32(dst, cap, &pos, body_len);
+    hdr_append(dst, cap, &pos, "\r\n");
+    if (extra) hdr_append(dst, cap, &pos, extra);
+    hdr_append(dst, cap, &pos, "Connection: close\r\nCache-Control: no-store\r\n\r\n");
     return pos;
 }
 
+static void fill_resp_seg(uint8_t *seg, uint32_t off, uint32_t n) {
+    uint32_t i = 0;
+    if (off < conn.resp_hdr_len) {
+        uint32_t h = conn.resp_hdr_len - off;
+        if (h > n) h = n;
+        for (i = 0; i < h; i++) seg[i] = (uint8_t)conn.dyn_hdr[off + i];
+    }
+    if (i < n) {
+        uint32_t boff = off + i - conn.resp_hdr_len;
+        uint32_t bl = n - i;
+        if (conn.resp_bkp_mtd >= 0) {
+            web_backup_read(conn.resp_bkp_mtd, boff, seg + i, bl);
+        } else {
+            n_cp(seg + i, conn.resp_body + boff, bl);
+        }
+    }
+}
+
+/* Send response segments while the TX window allows. */
+static void http_tx_pump(struct web_runtime *rt) {
+    while (conn.st == TCP_SENDING) {
+        uint32_t total = conn.resp_hdr_len + conn.resp_body_len;
+        uint32_t sent = conn.snd_nxt - conn.resp_base_seq;
+        uint32_t rem, chunk;
+        uint8_t seg[TX_CHUNK];
+        uint8_t fl;
+
+        if (sent >= total) break;
+        if ((uint32_t)(conn.snd_nxt - conn.snd_una) >= TX_WIN) break;
+        rem = total - sent;
+        chunk = rem > TX_CHUNK ? TX_CHUNK : rem;
+        fill_resp_seg(seg, sent, chunk);
+        fl = TCP_ACK | TCP_PSH;
+        if (sent + chunk >= total) fl |= TCP_FIN;
+        send_tcp(rt, fl, conn.snd_nxt, conn.rcv_nxt, seg, chunk);
+        conn.snd_nxt += chunk;
+        if (fl & TCP_FIN) {
+            conn.snd_nxt += 1u;
+            conn.st = TCP_FIN_WAIT;
+            break;
+        }
+    }
+}
+
 static void start_http_response(struct web_runtime *rt, const char *status, const char *ctype,
-                                const uint8_t *body, uint32_t blen) {
-    conn.resp_hdr_len = build_http_hdr(conn.dyn_hdr, status, ctype, blen);
-    conn.resp_hdr = (const uint8_t *)conn.dyn_hdr;
+                                const char *extra, const uint8_t *body, uint32_t blen, int bkp_mtd) {
+    conn.resp_hdr_len = build_http_hdr(conn.dyn_hdr, sizeof(conn.dyn_hdr),
+                                       status, ctype, extra, blen);
     conn.resp_body = body;
     conn.resp_body_len = blen;
-    conn.resp_sent = 0;
+    conn.resp_bkp_mtd = bkp_mtd;
+    conn.resp_base_seq = conn.snd_nxt;
     conn.snd_una = conn.snd_nxt;
+    conn.dup_acks = 0;
     conn.st = TCP_SENDING;
-
-    /* Send first chunk immediately */
-    uint32_t total = conn.resp_hdr_len + conn.resp_body_len;
-    uint32_t chunk = total > 1360u ? 1360u : total;
-    uint8_t seg[1360];
-    for (uint32_t i = 0; i < chunk; i++) {
-        seg[i] = (i < conn.resp_hdr_len) ? conn.resp_hdr[i] : conn.resp_body[i - conn.resp_hdr_len];
-    }
-    uint8_t fl = TCP_ACK | TCP_PSH;
-    if (chunk == total) { fl |= TCP_FIN; conn.st = TCP_FIN_WAIT; }
-    send_tcp(rt, fl, conn.snd_nxt, conn.rcv_nxt, seg, chunk);
-    conn.snd_nxt += chunk + ((fl & TCP_FIN) ? 1u : 0u);
-    conn.resp_sent = chunk;
+    http_tx_pump(rt);
 }
 
-static void send_next_http_chunk(struct web_runtime *rt) {
-    uint32_t total = conn.resp_hdr_len + conn.resp_body_len;
-    if (conn.resp_sent >= total) return;
-    uint32_t rem = total - conn.resp_sent;
-    uint32_t chunk = rem > 1360u ? 1360u : rem;
-    uint8_t seg[1360];
-    for (uint32_t i = 0; i < chunk; i++) {
-        uint32_t idx = conn.resp_sent + i;
-        seg[i] = (idx < conn.resp_hdr_len) ? conn.resp_hdr[idx] : conn.resp_body[idx - conn.resp_hdr_len];
-    }
-    uint8_t fl = TCP_ACK | TCP_PSH;
-    if (conn.resp_sent + chunk >= total) { fl |= TCP_FIN; conn.st = TCP_FIN_WAIT; }
-    send_tcp(rt, fl, conn.snd_nxt, conn.rcv_nxt, seg, chunk);
-    conn.snd_nxt += chunk + ((fl & TCP_FIN) ? 1u : 0u);
-    conn.resp_sent += chunk;
+static void respond_text(struct web_runtime *rt, const char *status, const char *msg) {
+    start_http_response(rt, status, "text/plain; charset=utf-8", NULL,
+                        (const uint8_t *)msg, n_strlen(msg), -1);
 }
 
-static int starts_with(const uint8_t *buf, uint32_t len, const char *pfx) {
-    uint32_t i = 0;
-    while (pfx[i]) {
-        if (i >= len || buf[i] != (uint8_t)pfx[i]) return 0;
-        i++;
-    }
+/* ---- HTTP request routing ---- */
+static int pa_streq(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+static int pa_starts(const char *s, const char *p) {
+    while (*p) { if (*s++ != *p++) return 0; }
     return 1;
+}
+
+static int pa_parse_u32(const char *s, uint32_t *out) {
+    uint32_t v = 0;
+    int digits = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10u + (uint32_t)(*s - '0');
+        s++;
+        digits++;
+        if (v > 100000u) return -1;
+    }
+    if (!digits || (*s != '\0' && *s != '&')) return -1;
+    *out = v;
+    return 0;
 }
 
 static uint32_t parse_content_length(const uint8_t *h, uint32_t n) {
@@ -283,48 +372,220 @@ static uint32_t parse_content_length(const uint8_t *h, uint32_t n) {
     return 0;
 }
 
+static void classify_request(struct web_runtime *rt) {
+    const char *h = (const char *)conn.hdr_buf;
+    uint32_t i = 0, pl = 0, mtd = 0;
+    int is_get = 0, is_post = 0;
+    char path[80];
+
+    conn.route = HR_404;
+    conn.req_mtd = -1;
+    conn.upload_route = 0;
+    conn.upload_cap = 0;
+
+    if (h[0] == 'G' && h[1] == 'E' && h[2] == 'T' && h[3] == ' ') { is_get = 1; i = 4; }
+    else if (h[0] == 'P' && h[1] == 'O' && h[2] == 'S' && h[3] == 'T' && h[4] == ' ') { is_post = 1; i = 5; }
+    else return;
+    while (i < conn.hdr_len && h[i] != ' ' && h[i] != '\r' && h[i] != '\n' && pl + 1 < sizeof(path))
+        path[pl++] = h[i++];
+    path[pl] = '\0';
+
+    if (is_get) {
+        if (pa_streq(path, "/") || pa_streq(path, "/index.html")) {
+            conn.route = HR_INDEX;
+        } else if (pa_streq(path, "/api/info")) {
+            conn.route = HR_INFO;
+        } else if (pa_starts(path, "/api/backup?mtd=")) {
+            if (pa_parse_u32(path + 16, &mtd) == 0 && mtd < WEB_MTD_COUNT) {
+                conn.route = HR_BACKUP;
+                conn.req_mtd = (int)mtd;
+            }
+        }
+    } else if (is_post) {
+        if (pa_streq(path, "/api/flash") || pa_streq(path, "/upload")) {
+            conn.route = HR_FLASH;
+            conn.upload_route = 1;
+            conn.upload_cap = rt->upload_cap;
+        } else if (pa_streq(path, "/api/update_bootweb")) {
+            conn.route = HR_UPDATE_BOOTWEB;
+            conn.upload_route = 1;
+            conn.upload_cap = WEB_BOOTWEB_MAX_UIMAGE_SIZE + 2048u;
+        } else if (pa_starts(path, "/api/restore_mtd?mtd=")) {
+            if (pa_parse_u32(path + 21, &mtd) == 0 && mtd < WEB_MTD_COUNT) {
+                uint32_t psz = web_mtd_part_size((int)mtd);
+                conn.route = HR_RESTORE_MTD;
+                conn.req_mtd = (int)mtd;
+                conn.upload_route = 1;
+                conn.upload_cap = psz + 2048u;
+                if (conn.upload_cap > rt->upload_cap) conn.upload_cap = rt->upload_cap;
+                if (conn.upload_cap < 2048u) conn.upload_cap = 2048u;
+            }
+        } else if (pa_streq(path, "/api/reboot") || pa_streq(path, "/reboot")) {
+            conn.route = HR_REBOOT;
+        }
+    }
+}
+
+/* Strip a browser multipart/form-data wrapper if present (leading boundary +
+ * part headers before "\r\n\r\n", trailing "\r\n--boundary--").  The new UI
+ * posts raw file bodies, this is for curl -F / form submissions. */
+static const uint8_t *strip_multipart(const uint8_t *buf, uint32_t len, uint32_t *out_len) {
+    uint32_t i, start = 0, end = len;
+
+    *out_len = len;
+    if (len < 64u || buf[0] != '-' || buf[1] != '-')
+        return buf;
+    for (i = 0; i + 4 <= len && i < 1024u; i++) {
+        if (buf[i] == '\r' && buf[i+1] == '\n' && buf[i+2] == '\r' && buf[i+3] == '\n') {
+            start = i + 4u;
+            break;
+        }
+    }
+    if (start == 0 || start >= len)
+        return buf;
+    for (i = len - 4u; i > start; i--) {
+        if (buf[i] == '\r' && buf[i+1] == '\n' && buf[i+2] == '-' && buf[i+3] == '-') {
+            end = i;
+            break;
+        }
+    }
+    if (end <= start)
+        return buf;
+    *out_len = end - start;
+    return buf + start;
+}
+
+static void copy_status_msg(struct web_runtime *rt, const char *s) {
+    uint32_t k = 0;
+    while (s[k] && k + 1 < sizeof(rt->status_msg)) {
+        rt->status_msg[k] = s[k];
+        k++;
+    }
+    rt->status_msg[k] = 0;
+}
+
 static void finish_http_request(struct web_runtime *rt) {
-    if (conn.method == 1) {
-        uint32_t plen = 0;
-        const char *page = web_index_page(&plen);
+    switch (conn.route) {
+    case HR_INDEX: {
         web_puts("[WEB] HTTP GET / -> 200 OK\n");
-        start_http_response(rt, "200 OK", "text/html; charset=utf-8",
-                            (const uint8_t *)page, plen);
-    } else if (conn.method == 2) {
-        web_puts("[WEB] HTTP POST /upload received, validating...\n");
+        start_http_response(rt, "200 OK", "text/html; charset=utf-8", NULL,
+                            (const uint8_t *)WEB_INDEX_HTML,
+                            (uint32_t)(sizeof(WEB_INDEX_HTML) - 1u), -1);
+        break;
+    }
+    case HR_INFO: {
+        static char jbuf[1280];
+        if (web_info_json(rt->status_msg, rt->last_result, jbuf, sizeof(jbuf)) != 0) {
+            respond_text(rt, "500 Internal Server Error", "info build failed");
+            break;
+        }
+        start_http_response(rt, "200 OK", "application/json", NULL,
+                            (const uint8_t *)jbuf, n_strlen(jbuf), -1);
+        break;
+    }
+    case HR_BACKUP: {
+        uint32_t bsz = 0;
+        char extra[112];
+        uint32_t ep = 0;
+
+        web_puts("[WEB] HTTP GET /api/backup\n");
+        if (conn.req_mtd < 0 || conn.req_mtd >= WEB_MTD_COUNT ||
+            web_backup_prepare(conn.req_mtd, &bsz) != 0 || bsz == 0u) {
+            respond_text(rt, "404 Not Found", "分区不存在或没有可用好块");
+            break;
+        }
+        hdr_append(extra, sizeof(extra), &ep, "Content-Disposition: attachment; filename=\"mtd");
+        hdr_u32(extra, sizeof(extra), &ep, (uint32_t)conn.req_mtd);
+        hdr_append(extra, sizeof(extra), &ep, "_");
+        hdr_append(extra, sizeof(extra), &ep, web_mtd_name(conn.req_mtd));
+        hdr_append(extra, sizeof(extra), &ep, ".bin\"\r\n");
+        web_wdt_suspend();
+        start_http_response(rt, "200 OK", "application/octet-stream", extra,
+                            NULL, bsz, conn.req_mtd);
+        break;
+    }
+    case HR_FLASH: {
+        int rc;
+        web_puts("[WEB] HTTP POST /api/flash received, validating...\n");
         rt->upload_len = conn.body_rcvd;
-        int rc = web_validate_pkg(rt->upload_buf, rt->upload_len, 0,
-                                  conn.dyn_body, sizeof(conn.dyn_body));
+        rc = web_validate_pkg(rt->upload_buf, rt->upload_len, 0,
+                              conn.dyn_body, sizeof(conn.dyn_body));
         if (rc == 0) {
             rt->pending_action = WEB_ACT_FLASH_B;
             rt->last_result = 0;
             rt->status_msg[0] = 0;
-            const char *ok_msg =
-                "校验通过，正在刷写 kernel + ubi 分区（约 1~2 分钟），请勿断电；完成后刷新本页查看结果。";
-            start_http_response(rt, "200 OK", "text/plain; charset=utf-8",
-                                (const uint8_t *)ok_msg, n_strlen(ok_msg));
+            respond_text(rt, "200 OK",
+                "校验通过，正在刷写 kernel + ubi 分区（约 1~2 分钟），请勿断电；完成后刷新本页查看结果。");
         } else {
-            uint32_t k = 0;
-            while (conn.dyn_body[k] && k + 1 < sizeof(rt->status_msg)) {
-                rt->status_msg[k] = conn.dyn_body[k];
-                k++;
-            }
-            rt->status_msg[k] = 0;
+            copy_status_msg(rt, conn.dyn_body);
             rt->last_result = -1;
-            start_http_response(rt, "400 Bad Request", "text/plain; charset=utf-8",
-                                (const uint8_t *)conn.dyn_body, n_strlen(conn.dyn_body));
+            start_http_response(rt, "400 Bad Request", "text/plain; charset=utf-8", NULL,
+                                (const uint8_t *)conn.dyn_body, n_strlen(conn.dyn_body), -1);
         }
-    } else if (conn.method == 4) {
+        break;
+    }
+    case HR_UPDATE_BOOTWEB: {
+        int rc;
+        uint32_t plen = 0;
+        const uint8_t *img = strip_multipart(rt->upload_buf, conn.body_rcvd, &plen);
+
+        if (img != rt->upload_buf) {
+            uint32_t k;
+            for (k = 0; k < plen; k++) rt->upload_buf[k] = img[k];
+        }
+        rt->upload_len = plen;
+        web_puts("[WEB] HTTP POST /api/update_bootweb received, validating...\n");
+        rc = web_bootweb_check(rt->upload_buf, plen, conn.dyn_body, sizeof(conn.dyn_body));
+        if (rc == 0) {
+            rt->pending_action = WEB_ACT_BOOTWEB_UPDATE;
+            rt->last_result = 0;
+            rt->status_msg[0] = 0;
+            respond_text(rt, "200 OK",
+                "BootWeb 镜像校验通过，正在写入闪存 0x200000 并回读校验（约 3~5 秒），请勿断电；完成后刷新本页查看结果。");
+        } else {
+            copy_status_msg(rt, conn.dyn_body);
+            rt->last_result = -1;
+            start_http_response(rt, "400 Bad Request", "text/plain; charset=utf-8", NULL,
+                                (const uint8_t *)conn.dyn_body, n_strlen(conn.dyn_body), -1);
+        }
+        break;
+    }
+    case HR_RESTORE_MTD: {
+        int rc;
+        uint32_t plen = 0;
+        const uint8_t *img = strip_multipart(rt->upload_buf, conn.body_rcvd, &plen);
+
+        if (img != rt->upload_buf) {
+            uint32_t k;
+            for (k = 0; k < plen; k++) rt->upload_buf[k] = img[k];
+        }
+        rt->upload_len = plen;
+        rt->upload_mtd = (uint32_t)conn.req_mtd;
+        web_puts("[WEB] HTTP POST /api/restore_mtd received, validating...\n");
+        rc = web_restore_check(conn.req_mtd, plen, conn.dyn_body, sizeof(conn.dyn_body));
+        if (rc == 0) {
+            rt->pending_action = WEB_ACT_RESTORE_MTD;
+            rt->last_result = 0;
+            rt->status_msg[0] = 0;
+            respond_text(rt, "200 OK",
+                "校验通过，正在擦除并写入分区（约 5~30 秒），请勿断电；完成后刷新本页查看结果。");
+        } else {
+            copy_status_msg(rt, conn.dyn_body);
+            rt->last_result = -1;
+            start_http_response(rt, "400 Bad Request", "text/plain; charset=utf-8", NULL,
+                                (const uint8_t *)conn.dyn_body, n_strlen(conn.dyn_body), -1);
+        }
+        break;
+    }
+    case HR_REBOOT:
         rt->pending_action = WEB_ACT_REBOOT;
-        const char *m = "正在退出恢复台，回到 U-Boot 启动流程...";
-        start_http_response(rt, "200 OK", "text/plain; charset=utf-8", (const uint8_t *)m, n_strlen(m));
-    } else if (conn.method == 3 || conn.method == 5 || conn.method == 6) {
-        const char *m = "本版本仅支持上传 sysupgrade.bin 刷写与 Reboot，不支持该操作。";
-        start_http_response(rt, "501 Not Implemented", "text/plain; charset=utf-8",
-                            (const uint8_t *)m, n_strlen(m));
-    } else {
+        respond_text(rt, "200 OK", "正在退出恢复台，回到 U-Boot 启动流程...");
+        break;
+    default: {
         const char *m = "404 Not Found";
-        start_http_response(rt, "404 Not Found", "text/plain", (const uint8_t *)m, n_strlen(m));
+        respond_text(rt, "404 Not Found", m);
+        break;
+    }
     }
 }
 
@@ -337,37 +598,43 @@ static void feed_http_bytes(struct web_runtime *rt, const uint8_t *data, uint32_
                 conn.hdr_buf[conn.hdr_len-2] == '\r' && conn.hdr_buf[conn.hdr_len-1] == '\n') {
                 conn.hdr_done = 1;
                 conn.hdr_buf[conn.hdr_len] = 0;
-                if (starts_with(conn.hdr_buf, conn.hdr_len, "GET / ")) conn.method = 1;
-                else if (starts_with(conn.hdr_buf, conn.hdr_len, "POST /upload ")) conn.method = 2;
-                else if (starts_with(conn.hdr_buf, conn.hdr_len, "POST /restore ")) conn.method = 3;
-                else if (starts_with(conn.hdr_buf, conn.hdr_len, "POST /reboot ")) conn.method = 4;
-                else if (starts_with(conn.hdr_buf, conn.hdr_len, "POST /boot-stock ")) conn.method = 5;
-                else if (starts_with(conn.hdr_buf, conn.hdr_len, "POST /boot-openwrt ")) conn.method = 6;
-                else conn.method = 9;
+                classify_request(rt);
                 conn.content_len = parse_content_length(conn.hdr_buf, conn.hdr_len);
                 conn.body_rcvd = 0;
+                if (conn.upload_route &&
+                    (conn.content_len == 0 || conn.content_len > conn.upload_cap)) {
+                    conn.upload_route = 0;
+                    conn.route = HR_404;
+                    respond_text(rt, "413 Payload Too Large",
+                                 "上传大小无效或超出该接口限制");
+                    return;
+                }
                 /* Feed any remaining bytes in this segment as body */
                 uint32_t rem = dlen - (i + 1);
-                if (rem > 0 && conn.method == 2) {
-                    if (conn.body_rcvd + rem <= rt->upload_cap) {
-                        n_cp(rt->upload_buf + conn.body_rcvd, data + i + 1, rem);
-                    }
-                    conn.body_rcvd += rem;
+                if (rem > 0 && conn.upload_route) {
+                    uint32_t take = rem;
+                    if (take > conn.upload_cap) take = conn.upload_cap;
+                    n_cp(rt->upload_buf, data + i + 1, take);
+                    conn.body_rcvd = take;
                 }
                 break;
             }
         }
-    } else if (conn.method == 2) {
-        if (conn.body_rcvd + dlen <= rt->upload_cap) {
+    } else if (conn.upload_route) {
+        uint32_t room = 0;
+        if (conn.body_rcvd < conn.upload_cap) room = conn.upload_cap - conn.body_rcvd;
+        if (dlen <= room) {
             n_cp(rt->upload_buf + conn.body_rcvd, data, dlen);
+            conn.body_rcvd += dlen;
+        } else {
+            n_cp(rt->upload_buf + conn.body_rcvd, data, room);
+            conn.body_rcvd += dlen; /* mark overflowed; finish will reject by length */
         }
-        conn.body_rcvd += dlen;
     }
 
-    if (conn.hdr_done) {
-        if (conn.method != 2 || conn.body_rcvd >= conn.content_len) {
+    if (conn.hdr_done && conn.st == TCP_ESTAB) {
+        if (!conn.upload_route || conn.body_rcvd >= conn.content_len)
             finish_http_request(rt);
-        }
     }
 }
 
@@ -388,18 +655,25 @@ static void handle_tcp(struct web_runtime *rt, const uint8_t *f, uint32_t len, u
 
     if (flags & TCP_RST) {
         if (conn.st != TCP_CLOSED && conn.peer_port == sport && n_eq(conn.peer_ip, f + 26, 4))
-            conn.st = TCP_CLOSED;
+            conn_release();
         return;
     }
 
     if (flags & TCP_SYN) {
-        /* Never let a stray SYN (e.g. favicon/preconnect) hijack an active firmware upload! */
-        if (conn.st == TCP_ESTAB && conn.method == 2 && (now_ms - conn.last_rx_ms) < 5000u &&
+        /* Never let a stray SYN (favicon/preconnect) hijack an active upload
+         * or a running partition backup download. */
+        if (conn.st != TCP_CLOSED && conn.st != TCP_SYN_RCVD &&
+            (conn.upload_route || conn.resp_bkp_mtd >= 0 || conn.route == HR_FLASH ||
+             conn.route == HR_UPDATE_BOOTWEB || conn.route == HR_RESTORE_MTD) &&
+            (uint32_t)(now_ms - conn.last_rx_ms) < 15000u &&
             (conn.peer_port != sport || !n_eq(conn.peer_ip, f + 26, 4))) {
             return;
         }
+        if (conn.st != TCP_CLOSED)
+            conn_release();
         web_puts("[WEB] TCP SYN\n");
         n_zero((uint8_t *)&conn, (uint32_t)sizeof(conn));
+        conn.resp_bkp_mtd = -1;
         n_cp(conn.peer_mac, f + 6, 6);
         n_cp(conn.peer_ip, f + 26, 4);
         conn.peer_port = sport;
@@ -426,7 +700,6 @@ static void handle_tcp(struct web_runtime *rt, const uint8_t *f, uint32_t len, u
         if (dlen > 0) {
             if (seq == conn.rcv_nxt) {
                 conn.rcv_nxt += dlen;
-                web_puts("[WEB] DATA\n");
                 feed_http_bytes(rt, data, dlen);
                 /* If still receiving upload body, ACK promptly */
                 if (conn.st == TCP_ESTAB) {
@@ -437,29 +710,42 @@ static void handle_tcp(struct web_runtime *rt, const uint8_t *f, uint32_t len, u
                 send_tcp(rt, TCP_ACK, conn.snd_nxt, conn.rcv_nxt, 0, 0);
             }
         }
-        if (flags & TCP_FIN) {
+        if ((flags & TCP_FIN) && conn.st == TCP_ESTAB) {
             conn.rcv_nxt += 1u;
             send_tcp(rt, TCP_ACK | TCP_FIN, conn.snd_nxt, conn.rcv_nxt, 0, 0);
-            conn.st = TCP_CLOSED;
+            conn_release();
         }
         return;
     }
 
-    if (conn.st == TCP_SENDING && (flags & TCP_ACK)) {
-        if (ack == conn.snd_nxt) {
-            conn.snd_una = ack;
-            send_next_http_chunk(rt);
+    if (conn.st == TCP_SENDING || conn.st == TCP_FIN_WAIT) {
+        if (flags & TCP_ACK) {
+            if ((int32_t)(ack - conn.snd_una) > 0 && (int32_t)(ack - conn.snd_nxt) <= 0) {
+                conn.snd_una = ack;
+                conn.dup_acks = 0;
+            } else if (ack == conn.snd_una && conn.snd_nxt != conn.snd_una) {
+                conn.dup_acks++;
+            }
+            if (conn.st == TCP_FIN_WAIT) {
+                if (ack == conn.snd_nxt) {
+                    conn_release();
+                } else if (conn.dup_acks >= 3u) {
+                    conn.dup_acks = 0;
+                    conn.snd_nxt = conn.snd_una;
+                    conn.st = TCP_SENDING;
+                    http_tx_pump(rt);
+                }
+            } else {
+                if (conn.dup_acks >= 3u) {
+                    conn.dup_acks = 0;
+                    conn.snd_nxt = conn.snd_una;
+                }
+                http_tx_pump(rt);
+            }
         }
-        return;
-    }
-
-    if (conn.st == TCP_FIN_WAIT) {
-        if (flags & TCP_FIN) {
+        if ((flags & TCP_FIN) && conn.st != TCP_CLOSED) {
             conn.rcv_nxt += 1u;
             send_tcp(rt, TCP_ACK, conn.snd_nxt, conn.rcv_nxt, 0, 0);
-            conn.st = TCP_CLOSED;
-        } else if ((flags & TCP_ACK) && ack == conn.snd_nxt) {
-            conn.st = TCP_CLOSED;
         }
     }
 }
@@ -492,8 +778,16 @@ void web_net_rx(struct web_runtime *rt, const uint8_t *frame, uint32_t len, uint
 }
 
 void web_net_tick(struct web_runtime *rt, uint32_t now_ms) {
-    (void)rt;
-    if (conn.st != TCP_CLOSED && (now_ms - conn.last_rx_ms) > 15000u) {
-        conn.st = TCP_CLOSED;
+    if (conn.st == TCP_SENDING || conn.st == TCP_FIN_WAIT) {
+        if ((uint32_t)(now_ms - conn.last_tx_ms) > 600u && conn.snd_nxt != conn.snd_una) {
+            conn.snd_nxt = conn.snd_una;
+            conn.dup_acks = 0;
+            if (conn.st == TCP_FIN_WAIT) conn.st = TCP_SENDING;
+            http_tx_pump(rt);
+        }
+    }
+    if (conn.st != TCP_CLOSED && (uint32_t)(now_ms - conn.last_rx_ms) > 120000u) {
+        web_puts("[WEB] TCP idle timeout\n");
+        conn_release();
     }
 }

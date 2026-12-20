@@ -616,13 +616,28 @@ void nand_set_restore_unlock(int allow)
 	g_allow_mtd_restore_write = allow ? 1 : 0;
 }
 
+/* BootWeb self-update region inside the u-boot partition:
+ * blocks 16..18 = 0x200000..0x260000 (uImage at 0x200000, U-Boot reads 256 KiB).
+ * Blocks 0..15 (U-Boot proper, 2 MiB) and block 19 (gap/state) stay read-only. */
+#define BOOTWEB_NAND_START_BLK	16U
+#define BOOTWEB_NAND_NR_BLKS	3U
+
 static int is_writable_block(uint32_t block)
 {
-	/* F7615MV30: blocks 0..19 (u-boot 3 MiB) NEVER writable */
-	if (block < ENV_START_BLK || block >= NAND_TOTAL_BLOCKS)
+	if (block >= NAND_TOTAL_BLOCKS)
 		return 0;
+	/* BootWeb self-update region (blocks 16..18, 0x200000..0x260000) */
+	if (block >= BOOTWEB_NAND_START_BLK &&
+	    block < BOOTWEB_NAND_START_BLK + BOOTWEB_NAND_NR_BLKS)
+		return 1;
 	/* U-Boot env (block 20) - writable for bootcmd management */
 	if (block >= ENV_START_BLK && block < ENV_START_BLK + ENV_NR_BLKS)
+		return 1;
+	/* mtd1 others (blocks 24..39) / mtd2 parameter-tags (blocks 40..55):
+	 * only when an explicit raw-partition restore is in progress. */
+	if (g_allow_mtd_restore_write &&
+	    block >= MTD1_OTHERS_START_BLK &&
+	    block < MTD2_PTAG_START_BLK + MTD2_PTAG_NR_BLKS)
 		return 1;
 	/* kernel partition (blocks 56..183, 16 MiB) - writable for OTA */
 	if (block >= MTD3_KERNEL_START_BLK &&

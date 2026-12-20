@@ -91,7 +91,7 @@
 
 #define UBI_DEFAULT_SEQ		0x5a584257U
 
-#define BOOTWEB_VERSION		"v2.2-f7615mv30-web"
+#define BOOTWEB_VERSION		"v2.3-f7615mv30-web"
 #define BOOTWEB_MAX_UIMAGE_SIZE	0x40000U /* 256 KiB (matches U-Boot nand read 0x40000) */
 
 /* Boot state in mtd6 */

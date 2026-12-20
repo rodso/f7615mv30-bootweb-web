@@ -18,11 +18,15 @@ LAN side assumed 192.168.0.205 / 255.255.255.0
 | Normal boot: no button held → returns to `bootcmd` → boots Linux directly | ✅ verified on hardware (2026-12-18) |
 | Recovery entry: hold Reset (gpio0.0) or WPS (gpio1.14) low at power-on → Web console | ✅ implemented with 50 ms debounce |
 | Boot from NAND `0x200000` via `bootm`, banner + `[WEB] ... ready` (recovery mode) | ✅ verified on hardware |
-| `GET /` → `HTTP/1.1 200 OK`, status/upload/Reboot page | ✅ verified on hardware |
-| `POST /upload` (multipart `fw`) → validate tar / FIT / SquashFS, flash kernel + UBI, read-back verify | ✅ verified on hardware (2026-12-17) |
-| `POST /reboot` → exit `net_loop`, hand back to U-Boot `bootcmd`, boot flashed OpenWrt | ✅ verified on hardware (2026-12-17) |
+| `GET /` → full Web UI (status, flash, BootWeb update, partition backup, partition restore, reboot) | ✅ built, host-tested (v2.3) |
+| `POST /upload` / `POST /api/flash` → validate tar / FIT / SquashFS, flash kernel + UBI, read-back verify | ✅ verified on hardware (2026-12-17) |
+| `POST /reboot` / `/api/reboot` → exit `net_loop`, hand back to U-Boot `bootcmd`, boot flashed OpenWrt | ✅ verified on hardware (2026-12-17) |
+| `GET /api/info` → JSON (model, version, kernel/UBI status, bad blocks, partition table, last result) | ✅ host-tested |
+| `GET /api/backup?mtd=N` → streamed backup of mtd0..mtd4 (good blocks in logical order) | ✅ host-tested |
+| `POST /api/restore_mtd?mtd=N` → write back mtd1/mtd2/mtd3 backup, read-back CRC verify | ✅ host-tested |
+| `POST /api/update_bootweb` → validate uImage, write BootWeb (blocks 16..18), read-back CRC | ✅ host-tested |
 | DHCP server | ❌ compiled out by default (see below) — guards against LAN pollution |
-| `/restore`, `/boot-stock`, `/boot-openwrt` | 501 Not Implemented (web flash + Reboot only) |
+| `/api/rebuild_ubi`, `/api/boot_oem`, `/api/restore_oem_boot`, `/restore`, `/boot-stock`, `/boot-openwrt` | ❌ not applicable — `404` (this board has no OEM partition and no empty-UBI rebuild flow; use firmware flash, partition restore and reboot) |
 
 > **DHCP off by default.** The upstream web code contains a tiny DHCP server (offers `192.168.0.205`). A stray DHCP server on a live LAN is harmful, so the handler is wrapped in `#ifdef WEB_ENABLE_DHCP_SERVER` and is **not** built unless you pass `-DhcpServer` (PowerShell) / `--dhcp-server` (bash). Keep it off on any shared network.
 
@@ -36,7 +40,34 @@ Upload an OpenWrt/ZWRT `squashfs-sysupgrade.bin` (tar containing `/kernel` FIT a
 - reads back FIT magic, `UBI#`/`UBI!`, and rootfs `hsqs` to verify;
 - stops the watchdog during erase/write and after flashing, so the result page stays reachable until Reboot.
 
-NAND blocks below 20 (U-Boot/bootenv/state) are always refused, so BootWeb cannot overwrite itself from the web UI.
+NAND blocks 0..15 and 19 (U-Boot proper, bootenv/state) are always refused to web writes. Blocks 16..18 (`0x200000`, 384 KiB) hold BootWeb and are only writable through the validated `/api/update_bootweb` path; mtd1 (`others`) and mtd2 (`parameter-tags`) are writable only through `/api/restore_mtd` (which unlocks them around the write and locks them again).
+
+### Feature parity with ZTE-BootWeb (v2.3)
+
+The official ZTE-BootWeb (`eth_httpd.c` + `webui.h`) exposes `/`, `/api/info`, `/api/backup?mtd=N`, `/api/rebuild_ubi`, `/api/reboot`, `/api/flash`, `/api/update_bootweb` (and its page also links `/api/restore_mtd?mtd=N`, `/api/boot_oem`, `/api/restore_oem_boot`, which upstream never implemented). This tree implements everything that has a meaning on F7615MV30:
+
+| Official feature | Implementation here |
+|---|---|
+| Status page | `GET /` serves a 9 KB offline page (no external assets): device/version/firmware/UBI/bad-block stats, last operation result, upload progress bars, partition list built from `/api/info` |
+| `/api/info` | JSON: `model`, `version`, `result` (1/0/-1), `status` (last operation message), `kernel_ok`, `ubi_ok`, `fw_bytes`, `bad_blocks`, `parts[]` (`idx`, `name`, `offset`, `size`, `good`, `bkp_size`) |
+| `/api/backup?mtd=N` | Streamed download (`Content-Disposition: attachment; filename="mtdN_name.bin"`), mtd0..mtd4, good blocks only in logical order (bad blocks skipped, same semantics as the official one); the 233 MiB UBI partition streams block-by-block through a 128 KiB cache; watchdog extended to 60 s while downloading |
+| `/api/flash` (+ legacy `/upload`) | sysupgrade tar → kernel FIT (mtd3) + synthetic UBI (mtd4), with optional multipart/form-data wrapper stripped |
+| `/api/restore_mtd?mtd=N` | Restore mtd1/mtd2/mtd3 from a raw backup (1 byte .. partition size). Short images leave the remaining blocks erased (0xff). Read-back CRC32 over the written region. **mtd0 is refused** (protected: U-Boot/BootWeb/bootenv); **mtd4 is refused** because 233 MiB exceeds the 80 MiB upload buffer — reflash firmware instead |
+| `/api/update_bootweb` | Validates a legacy ARM64 standalone uImage (magic, arch=22, type=1, comp=0, size 1 KiB..256 KiB, header + data CRC32), writes blocks 16..18 (`0x200000`), erases block 17 so a shorter image leaves no stale tail, reads back and compares data CRC32. Takes effect on reboot |
+| `/api/reboot` (+ legacy `/reboot`) | Exits `net_loop` only after the HTTP response has been ACKed/closed, returns to `bootcmd` |
+| `/api/rebuild_ubi`, `/api/boot_oem`, `/api/restore_oem_boot` | Not applicable: no OEM partition and no empty-UBI rebuild flow on this board |
+
+Write protection in `hw.c is_writable_block`:
+
+| NAND blocks | Region | Web write access |
+|---|---|---|
+| 0..15, 19 | U-Boot proper, bootenv/state | never |
+| 16..18 | BootWeb uImage (`0x200000`, 384 KiB) | only `web_bootweb_update` (validated uImage) |
+| 24..39 (mtd1), 40..55 (mtd2) | others, parameter-tags | only `web_restore_mtd` (unlocked during the write) |
+| 56..183 (mtd3) | kernel | flash / restore |
+| 184..2047 (mtd4) | UBI | flash |
+
+The upload buffer at `0x90000000` is 80 MiB; `POST` bodies exceeding either that or the target limit (256 KiB + header for BootWeb, partition size + header for restore) get `413`, and `Content-Length: 0` gets `413`.
 
 ---
 
@@ -92,13 +123,19 @@ pwsh -File build.ps1 -Zig C:\zig\zig.exe -Python C:\Python313\python.exe
 ```
 
 Output: `dist/webprobe.uImage`
-(`payload` 25374 B, total 25438 B, dcrc `0x3cf235e8`, sha256 `f6523f3892ee32c764a60dcdb14ea46d27042e0fbbd6c58e9cd9812e2e44970c` with the checked-in sources, DHCP off).
+(`payload` 47288 B, total 47352 B, dcrc `0x13183368`, sha256 `e5f68ae966130de0657daee6447da9f164dbf3b586eb515c9dbfebed28d9b339` with the checked-in sources, DHCP off).
 Build is deterministic — the same source + zig 0.14.1 reproduces the same sha256.
 
 Sanity checks run during build:
 
 - `tools/check_novec.py dist/webprobe.elf` → must print `0 FP/SIMD instruction(s)`
 - `tools/check_x18.py dist/webprobe.elf` → informational listing of x18 uses (C code *does* use x18; only accesses crossing into U-Boot are wrapped)
+
+Host-side regression tests (no hardware): see `tools/hosttest/README.md`
+
+```powershell
+pwsh -File tools/hosttest/run_tests.ps1 -Zig C:\zig\zig.exe -Python C:\Python313\python.exe
+```
 
 ---
 
@@ -112,10 +149,10 @@ Image goes to NAND offset **0x200000** (block 16, 128 KiB block, uImage ≤ 0x40
 setenv ipaddr 192.168.0.250
 setenv serverip 192.168.0.205
 tftp 0x8f000000 webprobe.uImage
-nand erase 0x200000 0x20000
-nand write 0x8f000000 0x200000 0x6800          # 26624 B, page-aligned >= 25438
-nand read 0x90000000 0x200000 0x6800
-cmp.b 0x8f000000 0x90000000 0x635e             # 25438 exact bytes
+nand erase 0x200000 0x60000
+nand write 0x8f000000 0x200000 0xc000          # 49152 B = 24 pages, page-aligned >= 47352
+nand read 0x90000000 0x200000 0xc000
+cmp.b 0x8f000000 0x90000000 0xb8f8             # 47352 exact bytes
 reset
 ```
 
@@ -123,12 +160,14 @@ reset
 
 ```sh
 wget -q http://192.168.0.205:8000/webprobe.uImage -O /tmp/wp.uImage
-sha256sum /tmp/wp.uImage                       # f6523f3892ee32c764a60dcdb14ea46d27042e0fbbd6c58e9cd9812e2e44970c
-flash_erase /dev/mtd0 0x200000 1
+sha256sum /tmp/wp.uImage                       # e5f68ae966130de0657daee6447da9f164dbf3b586eb515c9dbfebed28d9b339
+flash_erase /dev/mtd0 0x200000 3
 nandwrite -s 0x200000 -p /dev/mtd0 /tmp/wp.uImage
-dd if=/dev/mtd0 bs=2048 skip=1024 count=13 2>/dev/null | head -c 25438 | sha256sum
+dd if=/dev/mtd0 bs=2048 skip=1024 count=24 2>/dev/null | head -c 47352 | sha256sum
 sync
 ```
+
+Or from the Web recovery page itself: **更新 BootWeb** → upload `webprobe.uImage` (`POST /api/update_bootweb`), then click **重启设备**.
 
 Boot chain expected on the device (`bootcmd`):
 
@@ -144,10 +183,14 @@ nand read 0x8f000000 0x200000 0x40000; bootm 0x8f000000; ping 192.168.1.100; mtd
 
 | Method / path | Behaviour |
 |---|---|
-| `GET /` | HTML page (~1 KB): status line, file upload form (`POST /upload`, multipart field `fw`) + Reboot button |
-| `POST /upload` | Validates sysupgrade tar (FIT kernel + SquashFS root), sets flash action, replies `200` immediately; erase/write runs in the main loop (~1–2 min) and result appears on next `GET /` |
-| `POST /reboot` | `200` "正在退出恢复台，回到 U-Boot 启动流程...", exits `net_loop` and returns to U-Boot `bootcmd` |
-| `POST /restore`, `/boot-stock`, `/boot-openwrt` | `501 Not Implemented` (only sysupgrade upload + Reboot supported) |
+| `GET /` | Web UI: stats (`/api/info`), firmware flash, BootWeb update, partition backup list, partition restore (mtd1..mtd3), reboot |
+| `GET /api/info` | JSON status/partition info (see parity table) |
+| `GET /api/backup?mtd=N` | Streamed raw backup of partition `N` (0..4), bad blocks skipped. Missing/invalid `mtd` → `400` |
+| `POST /upload` or `POST /api/flash` | Validates sysupgrade tar (FIT kernel + SquashFS root), sets flash action, replies `200`; erase/write runs in the main loop (~1–2 min) and the result is reported by the next `/api/info` (page refreshes after the request) |
+| `POST /api/update_bootweb` | Validates uImage, replies `200`, writes BootWeb to blocks 16..18 with read-back CRC; invalid image → `400` |
+| `POST /api/restore_mtd?mtd=N` | Validates range (mtd1..mtd3) and length, replies `200`, writes partition with read-back CRC; mtd0/mtd4/empty/oversize → `400` |
+| `POST /reboot` or `POST /api/reboot` | `200` then exits `net_loop` and returns to U-Boot `bootcmd` |
+| `POST /restore`, `/boot-stock`, `/boot-openwrt`, `/api/rebuild_ubi`, unknown paths | `404 Not Found` |
 
 ---
 
@@ -159,12 +202,13 @@ bootweb/start.S               entry, ub_call1/ub_call2, ub_rx_hook_trampoline, _
 bootweb/bootweb.ld            link at 0x8f000000
 bootweb/main.c                bootweb_main → f7615_web_recovery_entry (-DBW_WEB_PROBE)
 bootweb/hw.c hw.h             NAND / timer / GPIO helpers used by the web flasher
-bootweb/web/                  web_f7615_main.c (net hook, WDT, loop), web_net.c (mini TCP/IP),
-                              web_flash_f7615.c (sysupgrade tar → kernel FIT + synthetic UBI flasher),
-                              web_recovery.h (geometry/offsets), web_html.h (minimal page)
+bootweb/web/                  web_f7615_main.c (net hook, WDT, loop), web_net.c (mini TCP/IP + HTTP router),
+                              web_flash_f7615.c (flash / backup / restore / BootWeb update / info engine),
+                              web_recovery.h (geometry/offsets/run-state), web_html.h (offline Web UI)
 bootweb/mkimage_standalone.py wraps raw bin into legacy uImage ("F7615MV30 BootWeb")
 tools/check_novec.py          hard gate: zero FP/SIMD instructions
 tools/check_x18.py            audit print: x18/w18 references
+tools/hosttest/               host-side tests: flash engine (virtual NAND) + HTTP/TCP protocol suite
 prebuilt/webprobe.uImage      the DHCP-off build of this tree (sha256 in prebuilt/sha256sums.txt)
 docs/ROOT-CAUSE-x18.md        why the first attempt hung on TCP SYN + the x18 fix
 ```

@@ -3,3 +3,7 @@ dist/
 *.o
 __pycache__/
 *.pyc
+*.pdb
+*.lib
+*.exe
+*.dll

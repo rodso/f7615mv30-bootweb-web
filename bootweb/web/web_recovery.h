@@ -44,57 +44,6 @@ struct sr74_slot_geom {
     uint32_t nand_overlay_len;
 };
 
-/* U-Boot native symbol offsets (relative to relocated boot_base) */
-#ifdef TARGET_7B4
-#define UB_PROFILE_LABEL    "V1.0.0.7B4.8000"
-#define UB_PKG_HINT         "SR7410-WEB-7B4-*.bin"
-#define UB6B3_NET_INIT        0x6dd5cu
-#define UB6B3_ETH_INIT        0x6d860u
-#define UB6B3_ETH_HALT        0x6d8e4u
-#define UB6B3_ETH_SEND        0x6d91cu
-#define UB6B3_ETH_RX          0x6d944u
-#define UB6B3_PACKET_PROCESS  0x6dfc0u
-#define UB6B3_CTRL_C          0x0fd98u
-#define UB6B3_GET_TIMER       0x6af54u
-#define UB6B3_PUTS            0x0fc44u
-#define UB6B3_CMD_NAND_TBL    0xcf480u
-#define UB6B3_CMD_NAND_FN     0x08ad4u
-#define UB6B3_CMD_RESET_TBL   0xcf800u
-#define UB6B3_CMD_RESET_FN    0x41538u
-#define UB6B3_CMD_SAVEENV_TBL 0xcf870u
-#define UB6B3_CMD_SAVEENV_FN  0x0aea4u
-#define UB6B3_CMD_SETENV_TBL  0xcf8a8u
-#define UB6B3_CMD_SETENV_FN   0x0b35cu
-#define UB6B3_GETENV          0x0b5b8u
-#define UB6B3_PDT_RET_PATCH   0x334bcu
-#define UB6B3_NETDEBUG_SLOT   0xcf508u
-#define UB6B3_DEVICE_SLOT     0x2eb788u
-#else
-#define UB_PROFILE_LABEL    "V1.0.0.6B3.8000"
-#define UB_PKG_HINT         "SR7410-WEB-6B3-*.bin"
-#define UB6B3_NET_INIT        0x6dd94u
-#define UB6B3_ETH_INIT        0x6d898u
-#define UB6B3_ETH_HALT        0x6d91cu
-#define UB6B3_ETH_SEND        0x6d954u
-#define UB6B3_ETH_RX          0x6d97cu
-#define UB6B3_PACKET_PROCESS  0x6dff8u
-#define UB6B3_CTRL_C          0x0fd98u
-#define UB6B3_GET_TIMER       0x6af88u
-#define UB6B3_PUTS            0x0fc44u
-#define UB6B3_CMD_NAND_TBL    0xcc600u
-#define UB6B3_CMD_NAND_FN     0x08ad4u
-#define UB6B3_CMD_RESET_TBL   0xcc980u
-#define UB6B3_CMD_RESET_FN    0x41728u
-#define UB6B3_CMD_SAVEENV_TBL 0xcc9f0u
-#define UB6B3_CMD_SAVEENV_FN  0x0aea4u
-#define UB6B3_CMD_SETENV_TBL  0xcca28u
-#define UB6B3_CMD_SETENV_FN   0x0b35cu
-#define UB6B3_GETENV          0x0b5b8u
-#define UB6B3_PDT_RET_PATCH   0x33218u
-#define UB6B3_NETDEBUG_SLOT   0xcc688u
-#define UB6B3_DEVICE_SLOT     0x2e8758u
-#endif
-
 /* ZX279133 GPIO MMIO */
 #define ZX_GPIO0_BASE         0x10d10000ull /* Reset button = pin 0, active low */
 #define ZX_GPIO1_BASE         0x10d10040ull /* White LED = pin 1, Red LED = pin 11, active low */
@@ -102,9 +51,18 @@ struct sr74_slot_geom {
 #define ZX_GPIO_DI_OFF        0x14u /* input readback (GPIO0 bit0 = Reset active-low) */
 #define ZX_GPIO_DO_OFF        0x20u /* output value (GPIO1 bit11 = RED, bit1 = WHITE, active-low) */
 
-/* Upload RAM buffer (DDR4 1024 MiB: 0x80000000..0xbfffffff; U-Boot relocated ~0xbf500000) */
+/* Upload RAM buffer (512 MiB DDR: 0x80000000..0x9fffffff; U-Boot relocated ~0xbf500000 on 1G) */
 #define WEB_UPLOAD_BUF_ADDR   0x90000000ull
 #define WEB_UPLOAD_BUF_CAP    (80u * 1024u * 1024u) /* 80 MiB */
+
+/* F7615MV30 flash layout (ZY, 5 partitions, matches /proc/mtd) */
+#define WEB_MTD_UBOOT   0
+#define WEB_MTD_OTHERS  1
+#define WEB_MTD_PTAG    2
+#define WEB_MTD_KERNEL  3
+#define WEB_MTD_UBI     4
+#define WEB_MTD_COUNT   5
+#define WEB_BOOTWEB_MAX_UIMAGE_SIZE 0x40000u /* 256 KiB, matches U-Boot nand read */
 
 /* Action requested by HTTP handler, executed after HTTP response is flushed */
 enum web_pending_action {
@@ -114,6 +72,8 @@ enum web_pending_action {
     WEB_ACT_REBOOT = 3,
     WEB_ACT_BOOT_STOCK_KEEP = 4,
     WEB_ACT_BOOT_OPENWRT = 5,
+    WEB_ACT_BOOTWEB_UPDATE = 6,
+    WEB_ACT_RESTORE_MTD = 7,
 };
 
 struct web_runtime {
@@ -125,6 +85,7 @@ struct web_runtime {
     uint8_t *upload_buf;
     uint32_t upload_cap;
     uint32_t upload_len;
+    uint32_t upload_mtd;     /* target partition for WEB_ACT_RESTORE_MTD */
     uint32_t dry_run;        /* 1 = validate only, do not erase/write NAND */
     enum web_pending_action pending_action;
     char     status_msg[256];
@@ -143,15 +104,31 @@ int web_reset_pressed(void);
 
 /* Helpers in web_f7615_main.c */
 int web_validate_pkg(const uint8_t *buf, uint32_t len, const struct sr74_slot_geom *g, char *msg, uint32_t msg_cap);
-const char *web_index_page(uint32_t *len_out);
+void web_wdt_suspend(void);
+void web_wdt_resume(void);
 
 /* Helpers in web_flash_f7615.c */
 int web_fw_check(const uint8_t *img, size_t len, char *msg, size_t msg_cap);
 int web_fw_flash(const uint8_t *img, size_t len, char *msg, size_t msg_cap);
+/* MTD partition metadata / raw backup streaming */
+const char *web_mtd_name(int mtd_idx);
+uint32_t web_mtd_part_size(int mtd_idx);
+int web_backup_prepare(int mtd_idx, uint32_t *size_out);
+void web_backup_read(int mtd_idx, uint32_t off, uint8_t *dst, uint32_t len);
+/* /api/info JSON (model, version, kernel/ubi status, bad blocks, parts,
+ * plus last operation result passed from the web runtime) */
+int web_info_json(const char *last_msg, int last_result, char *buf, size_t cap);
+/* BootWeb self-update (uImage -> NAND 0x200000) */
+int web_bootweb_check(const uint8_t *img, size_t len, char *msg, size_t cap); /* validate only */
+int web_bootweb_update(const uint8_t *img, size_t len, char *msg, size_t cap);
+/* Raw partition restore (mtd1 others / mtd2 parameter-tags / mtd3 kernel) */
+int web_restore_check(int mtd_idx, size_t len, char *msg, size_t cap); /* validate target only */
+int web_restore_mtd(int mtd_idx, const uint8_t *img, size_t len, char *msg, size_t cap);
 
 /* Helpers in web_net.c */
 void web_net_init(struct web_runtime *rt);
 void web_net_rx(struct web_runtime *rt, const uint8_t *frame, uint32_t len, uint32_t now_ms);
 void web_net_tick(struct web_runtime *rt, uint32_t now_ms);
+int  web_net_active(void); /* 1 while a connection is still open */
 
 #endif
