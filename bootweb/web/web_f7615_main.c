@@ -270,29 +270,85 @@ static void unhook_packet_rx(void) {
     g_hooked = 0;
 }
 
-/* Recovery entry is opt-in: on a normal power-on return immediately so
- * U-Boot bootcmd continues straight to the kernel. Hold Reset (gpio0.0) or
- * WPS (gpio1.14) low for 50 ms at power-on to enter the web console. */
+/* ---- entry helpers ---- */
+static void web_puts_ip(const uint8_t ip[4])
+{
+    char b[24];
+    int n = 0, i;
+
+    for (i = 0; i < 4; i++) {
+        uint8_t v = ip[i];
+        char t[4];
+        int k = 0;
+        if (v >= 100) t[k++] = (char)('0' + v / 100);
+        if (v >= 10) t[k++] = (char)('0' + (v / 10) % 10);
+        t[k++] = (char)('0' + v % 10);
+        { int j; for (j = 0; j < k; j++) b[n++] = t[j]; }
+        if (i < 3) b[n++] = '.';
+    }
+    b[n] = 0;
+    web_puts(b);
+}
+
+/* Recovery entry is opt-in: normal power-on waits WEB_KEY_WINDOW_MS for a
+ * held Reset (gpio0.0) or WPS (gpio1.14) button and otherwise returns so
+ * U-Boot bootcmd continues straight to the kernel.  U-Boot reaches this
+ * image ~4-5 s after power-on, so keep watching for a few seconds instead
+ * of sampling only one instant (a short press right at power-on used to be
+ * missed).  Entering recovery needs the button low continuously for 30 ms. */
+#define WEB_KEY_WINDOW_MS 3000u
+static int btn_mask_low(void)
+{
+    int m = 0;
+    if (gpio_get(GPIO_BTN_RESET) == 0) m |= 1;
+    if (gpio_get(GPIO_BTN_WLAN) == 0) m |= 2;
+    return m;
+}
+
 static int recovery_button_held(void)
 {
-    int i;
+    uint32_t t0;
+    int low_cnt = 0, mask;
+
     timer_init();
     gpio_init();
 
-    if (gpio_get(GPIO_BTN_RESET) != 0 && gpio_get(GPIO_BTN_WLAN) != 0)
-        return 0;
-    for (i = 0; i < 5; i++) {
+    mask = btn_mask_low();
+    web_puts("[WEB] btn check: Reset(gpio0.0)=");
+    web_puts((mask & 1) ? "LOW" : "high");
+    web_puts(" WPS(gpio1.14)=");
+    web_puts((mask & 2) ? "LOW" : "high");
+    web_puts("; 3s key window...\n");
+
+    t0 = web_now_ms();
+    for (;;) {
+        mask = btn_mask_low();
+        if (mask) {
+            if (++low_cnt >= 3) {
+                web_puts("[WEB] recovery key: ");
+                web_puts((mask & 1) ? "Reset" : "WPS");
+                web_puts(" held\n");
+                return 1;
+            }
+        } else {
+            low_cnt = 0;
+        }
+        if ((uint32_t)(web_now_ms() - t0) >= WEB_KEY_WINDOW_MS)
+            break;
         mdelay(10);
-        if (gpio_get(GPIO_BTN_RESET) != 0 && gpio_get(GPIO_BTN_WLAN) != 0)
-            return 0;
     }
-    return 1;
+    return 0;
 }
 
 /* ---- entry point ---- */
 int f7615_web_recovery_entry(void)
 {
     uint64_t g = get_gd();
+    static const uint8_t def_mac[6] = WEB_DEFAULT_SERVER_MAC;
+    static const uint8_t def_ip[4] = WEB_DEFAULT_SERVER_IP;
+    static const uint8_t def_cli[4] = WEB_DEFAULT_CLIENT_IP;
+    static const uint8_t def_mask[4] = WEB_DEFAULT_NETMASK;
+    int i;
 
     if (g < 0x80000000ull || g >= 0xc0000000ull) return -1;
     g_base = *(volatile uint64_t *)(uintptr_t)(g + 0x70);
@@ -303,17 +359,30 @@ int f7615_web_recovery_entry(void)
         return 0;
     }
 
+    for (i = 0; i < 6; i++) g_rt.server_mac[i] = def_mac[i];
+    for (i = 0; i < 4; i++) {
+        g_rt.server_ip[i] = def_ip[i];
+        g_rt.client_ip[i] = def_cli[i];
+        g_rt.netmask[i] = def_mask[i];
+    }
+
     web_puts("\n========================================\n");
     web_puts(" F7615MV30 Web Recovery (U-Boot net stack)\n");
-    web_puts(" http://192.168.0.250/\n");
+    web_puts(" http://");
+    web_puts_ip(g_rt.server_ip);
+    web_puts("/\n DHCP server: ");
+#ifdef WEB_ENABLE_DHCP_SERVER
+    web_puts("ON (PC gets ");
+    web_puts_ip(g_rt.client_ip);
+    web_puts(")\n");
+#else
+    web_puts("OFF (set PC to ");
+    web_puts_ip(g_rt.server_ip);
+    web_puts(" subnet)\n");
+#endif
     web_puts("========================================\n");
 
     g_rt.boot_base   = g_base;
-    g_rt.server_mac[0]=0x00; g_rt.server_mac[1]=0x29; g_rt.server_mac[2]=0x47;
-    g_rt.server_mac[3]=0x00; g_rt.server_mac[4]=0x00; g_rt.server_mac[5]=0x32;
-    g_rt.server_ip[0]=192; g_rt.server_ip[1]=168; g_rt.server_ip[2]=0; g_rt.server_ip[3]=250;
-    g_rt.client_ip[0]=192; g_rt.client_ip[1]=168; g_rt.client_ip[2]=0; g_rt.client_ip[3]=205;
-    g_rt.netmask[0]=255; g_rt.netmask[1]=255; g_rt.netmask[2]=255; g_rt.netmask[3]=0;
     g_rt.upload_buf = (uint8_t *)(uintptr_t)0x90000000ull;
     g_rt.upload_cap = 80u*1024u*1024u;
     g_rt.upload_len = 0;

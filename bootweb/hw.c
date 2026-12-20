@@ -633,21 +633,20 @@ static int is_writable_block(uint32_t block)
 	/* U-Boot env (block 20) - writable for bootcmd management */
 	if (block >= ENV_START_BLK && block < ENV_START_BLK + ENV_NR_BLKS)
 		return 1;
-	/* mtd1 others (blocks 24..39) / mtd2 parameter-tags (blocks 40..55):
-	 * only when an explicit raw-partition restore is in progress. */
+	/* mtd1 others / mtd2 parameter-tags / mtd3 wlan / mtd4 usercfg /
+	 * mtd5 middle (blocks 24..183): only when an explicit raw-partition
+	 * restore is in progress. */
 	if (g_allow_mtd_restore_write &&
 	    block >= MTD1_OTHERS_START_BLK &&
-	    block < MTD2_PTAG_START_BLK + MTD2_PTAG_NR_BLKS)
+	    block < MTD6_KERNEL_START_BLK)
 		return 1;
-	/* kernel partition (blocks 56..183, 16 MiB) - writable for OTA */
-	if (block >= MTD3_KERNEL_START_BLK &&
-	    block < MTD3_KERNEL_START_BLK + MTD3_KERNEL_NR_BLKS)
+	/* kernel partition (blocks 184..311, 16 MiB @ 0x1700000) - OTA */
+	if (block >= MTD6_KERNEL_START_BLK &&
+	    block < MTD6_KERNEL_START_BLK + MTD6_KERNEL_NR_BLKS)
 		return 1;
-	/* UBI partition (blocks 184..2047, 233 MiB) - writable for OTA */
-	if (block >= MTD4_UBI_START_BLK &&
-	    block < MTD4_UBI_START_BLK + MTD4_UBI_NR_BLKS)
-		return 1;
-	if (g_allow_mtd_restore_write && block >= MTD4_UBI_START_BLK)
+	/* UBI partition (blocks 312..2047, 217 MiB @ 0x2700000) - OTA */
+	if (block >= MTD7_UBI_START_BLK &&
+	    block < MTD7_UBI_START_BLK + MTD7_UBI_NR_BLKS)
 		return 1;
 	return 0;
 }
@@ -772,13 +771,16 @@ int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
 	return 0;
 }
 
-/* F7615MV30 ZWRT partition table (5 partitions, matches /proc/mtd) */
-static const struct mtd_info_entry g_mtd_table_f7615mv30[5] = {
+/* F7615MV30 ZWRT partition table (8 partitions, matches /proc/mtd) */
+static const struct mtd_info_entry g_mtd_table_f7615mv30[8] = {
 	{ "u-boot",         0x0000000U, 0x0300000U },  /* 3 MiB */
 	{ "others",         0x0300000U, 0x0200000U },  /* 2 MiB */
 	{ "parameter-tags", 0x0500000U, 0x0200000U },  /* 2 MiB */
-	{ "kernel",         0x0700000U, 0x1000000U },  /* 16 MiB */
-	{ "ubi",            0x1700000U, 0x0e900000U }, /* 233 MiB */
+	{ "wlan",           0x0700000U, 0x0200000U },  /* 2 MiB */
+	{ "usercfg",        0x0900000U, 0x0800000U },  /* 8 MiB */
+	{ "middle",         0x1100000U, 0x0600000U },  /* 6 MiB */
+	{ "kernel",         0x1700000U, 0x1000000U },  /* 16 MiB */
+	{ "ubi",            0x2700000U, 0x0d900000U }, /* 217 MiB */
 };
 
 int hw_is_f7615mv30(void)
@@ -795,7 +797,7 @@ const char *hw_get_model_name(void)
 const struct mtd_info_entry *get_mtd_table(uint32_t *count)
 {
 	if (count)
-		*count = 5U;
+		*count = 8U;
 	return g_mtd_table_f7615mv30;
 }
 

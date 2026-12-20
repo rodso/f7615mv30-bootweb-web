@@ -6,8 +6,8 @@
 #   - python3 with `capstone`    pip install capstone            (PYTHON=python3)
 #
 # Usage:
-#   ./build.sh
-#   ./build.sh --dhcp-server     # also compile the (LAN-polluting) DHCP server
+#   ./build.sh                    # DHCP server is ON by default
+#   ./build.sh --no-dhcp-server   # compile without the DHCP server
 set -euo pipefail
 
 ZIG="${ZIG:-zig}"
@@ -39,8 +39,8 @@ FLAGS=(
   "$BW/web/web_flash_f7615.c"
   -o "$ELF"
 )
-if [[ "${1:-}" == "--dhcp-server" ]]; then
-  FLAGS+=(-DWEB_ENABLE_DHCP_SERVER)
+if [[ "${1:-}" == "--no-dhcp-server" ]]; then
+  FLAGS+=(-DNO_DHCP_SERVER)
 fi
 
 echo "Compiling $ELF with zig ..."

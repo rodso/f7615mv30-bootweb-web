@@ -55,12 +55,15 @@
 #define NAND_BLOCK_SIZE		(NAND_PAGE_SIZE * NAND_PAGES_PER_BLK)
 #define NAND_TOTAL_BLOCKS	2048U
 
-/* F7615MV30 ZWRT partition boundaries (128 KiB block indices)
- * mtd0 u-boot:       0x00000000-0x00300000 (blocks 0..23)
- * mtd1 others:       0x00300000-0x00500000 (blocks 24..39)
- * mtd2 parameter:    0x00500000-0x00700000 (blocks 40..55)
- * mtd3 kernel:       0x00700000-0x01700000 (blocks 56..183)
- * mtd4 ubi:          0x01700000-0x10000000 (blocks 184..2047) - 233 MiB
+/* F7615MV30 / ZWRT standard partition boundaries (128 KiB block indices)
+ * mtd0 u-boot:         0x00000000-0x00300000 (blocks 0..23)
+ * mtd1 others:         0x00300000-0x00500000 (blocks 24..39)
+ * mtd2 parameter-tags: 0x00500000-0x00700000 (blocks 40..55)
+ * mtd3 wlan:           0x00700000-0x00900000 (blocks 56..71)
+ * mtd4 usercfg:        0x00900000-0x01100000 (blocks 72..135)
+ * mtd5 middle:         0x01100000-0x01700000 (blocks 136..183)
+ * mtd6 kernel:         0x01700000-0x02700000 (blocks 184..311)
+ * mtd7 ubi:            0x02700000-0x10000000 (blocks 312..2047) - 217 MiB
  */
 #define MTD0_UBOOT_START_BLK	0U
 #define MTD0_UBOOT_NR_BLKS	24U		/* 3 MiB */
@@ -74,19 +77,34 @@
 #define MTD2_PTAG_START_BLK	40U
 #define MTD2_PTAG_NR_BLKS	16U		/* 2 MiB */
 
-#define MTD3_KERNEL_START_BLK	56U
-#define MTD3_KERNEL_NR_BLKS	128U		/* 16 MiB */
+#define MTD3_WLAN_START_BLK	56U
+#define MTD3_WLAN_NR_BLKS	16U		/* 2 MiB */
 
-#define MTD4_UBI_START_BLK	184U		/* 0x1700000 */
-#define MTD4_UBI_NR_BLKS	1864U		/* 233 MiB = 0xe900000, blocks 184..2047 */
+#define MTD4_USERCFG_START_BLK	72U
+#define MTD4_USERCFG_NR_BLKS	64U		/* 8 MiB */
+
+#define MTD5_MIDDLE_START_BLK	136U
+#define MTD5_MIDDLE_NR_BLKS	48U		/* 6 MiB */
+
+#define MTD6_KERNEL_START_BLK	184U		/* 0x1700000 */
+#define MTD6_KERNEL_NR_BLKS	128U		/* 16 MiB */
+
+#define MTD7_UBI_START_BLK	312U		/* 0x2700000 */
+#define MTD7_UBI_NR_BLKS	1736U		/* 217 MiB = 0xd900000, blocks 312..2047 */
+
+/* Legacy names kept for the non-webprobe standalone path (ubi_flash.c) */
+#define MTD3_KERNEL_START_BLK	MTD6_KERNEL_START_BLK
+#define MTD3_KERNEL_NR_BLKS	MTD6_KERNEL_NR_BLKS
+#define MTD4_UBI_START_BLK	MTD7_UBI_START_BLK
+#define MTD4_UBI_NR_BLKS	MTD7_UBI_NR_BLKS
 
 /* Historical (unused by the web recovery path; BootWeb now lives at
  * 0x200000 in the u-boot partition, loaded by U-Boot bootcmd). */
 #define MTD5_BOOTWEB_START_BLK	2032U	/* 0x0ff00000 */
 #define MTD5_BOOTWEB_NR_BLKS	16U		/* 1 MiB = 0x100000 */
 
-#define KERNEL_MTD_IDX		3U
-#define UBI_MTD_IDX		4U
+#define KERNEL_MTD_IDX		6U
+#define UBI_MTD_IDX		7U
 #define BOOTWEB_MTD_IDX		1U
 
 #define UBI_DEFAULT_SEQ		0x5a584257U

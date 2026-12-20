@@ -3,10 +3,11 @@
  * F7615MV30 Web Recovery: sysupgrade.bin flash engine.
  *
  * Accepts an OpenWrt sysupgrade tar (CONTROL + kernel FIT + root SquashFS,
- * wrapped in HTTP multipart/form-data or raw POST body) and writes:
- *   1. raw FIT  -> kernel partition  (blocks 56..183, 16 MiB @ 0x700000)
+ * wrapped in HTTP multipart/form-data or raw POST body) and writes the ZWRT
+ * standard layout (8 partitions, 16M kernel + 217M UBI):
+ *   1. raw FIT  -> kernel partition  (blocks 184..311, 16 MiB @ 0x1700000)
  *   2. synthesized minimal UBI (layout + rootfs + empty autoresize
- *      rootfs_data) -> ubi partition (blocks 184..2047, 233 MiB @ 0x1700000)
+ *      rootfs_data) -> ubi partition (blocks 312..2047, 217 MiB @ 0x2700000)
  *
  * The UBI image format matches what OpenWrt's nand_upgrade_tar produces:
  * EC header (page 0) + VID header (page 1) + LEB data (pages 2..).
@@ -257,14 +258,14 @@ static int fw_parse(const uint8_t *img, size_t len, struct fw_parts *out,
 		put_msg(msg, msg_cap, "rootfs 不是 SquashFS 镜像（hsqs 无效）");
 		return -1;
 	}
-	if ((kern_len + NAND_BLOCK_SIZE - 1U) / NAND_BLOCK_SIZE > MTD3_KERNEL_NR_BLKS) {
+	if ((kern_len + NAND_BLOCK_SIZE - 1U) / NAND_BLOCK_SIZE > MTD6_KERNEL_NR_BLKS) {
 		put_msg(msg, msg_cap, "内核超过 16 MiB kernel 分区容量");
 		return -1;
 	}
 	{
 		uint32_t r_pebs = (uint32_t)((root_len + UBI_LEB_SIZE - 1U) / UBI_LEB_SIZE);
-		if (r_pebs + 2U + 9U > MTD4_UBI_NR_BLKS) {
-			put_msg(msg, msg_cap, "rootfs 超过 233 MiB ubi 分区容量");
+		if (r_pebs + 2U + 9U > MTD7_UBI_NR_BLKS) {
+			put_msg(msg, msg_cap, "rootfs 超过 217 MiB ubi 分区容量");
 			return -1;
 		}
 	}
@@ -481,8 +482,8 @@ int web_fw_flash(const uint8_t *img, size_t len, char *msg, size_t msg_cap)
 
 	/* 1. raw FIT -> kernel partition */
 	web_puts("[WebFlash] writing kernel FIT...\n");
-	if (fw_write_raw(p.kern, p.kern_len, MTD3_KERNEL_START_BLK,
-			 MTD3_KERNEL_NR_BLKS, 0, msg, msg_cap) != 0)
+	if (fw_write_raw(p.kern, p.kern_len, MTD6_KERNEL_START_BLK,
+			 MTD6_KERNEL_NR_BLKS, 0, msg, msg_cap) != 0)
 		return -1;
 
 	/* 2. synthesize minimal UBI (rootfs + rootfs_data) */
@@ -525,17 +526,17 @@ int web_fw_flash(const uint8_t *img, size_t len, char *msg, size_t msg_cap)
 	synth_len = (size_t)total_pebs * NAND_BLOCK_SIZE;
 	web_puts("[WebFlash] writing synthesized UBI...\n");
 
-	if (fw_write_raw(out_ubi, synth_len, MTD4_UBI_START_BLK,
-			 MTD4_UBI_NR_BLKS, 1, msg, msg_cap) != 0)
+	if (fw_write_raw(out_ubi, synth_len, MTD7_UBI_START_BLK,
+			 MTD7_UBI_NR_BLKS, 1, msg, msg_cap) != 0)
 		return -1;
 
 	/* 3. light read-back verification */
-	if (fw_nth_good_blk(MTD3_KERNEL_START_BLK, MTD3_KERNEL_NR_BLKS, 0, &vblk) != 0 ||
+	if (fw_nth_good_blk(MTD6_KERNEL_START_BLK, MTD6_KERNEL_NR_BLKS, 0, &vblk) != 0 ||
 	    nand_read_page(vblk, 0, chk) != 0 || be32_r(chk) != FDT_MAGIC) {
 		put_msg(msg, msg_cap, "kernel 写入后回读校验失败");
 		return -1;
 	}
-	if (fw_nth_good_blk(MTD4_UBI_START_BLK, MTD4_UBI_NR_BLKS, 0, &vblk) != 0 ||
+	if (fw_nth_good_blk(MTD7_UBI_START_BLK, MTD7_UBI_NR_BLKS, 0, &vblk) != 0 ||
 	    nand_read_page(vblk, 0, chk) != 0 || be32_r(chk) != UBI_EC_MAGIC) {
 		put_msg(msg, msg_cap, "UBI 擦写块 0 回读校验失败");
 		return -1;
@@ -544,7 +545,7 @@ int web_fw_flash(const uint8_t *img, size_t len, char *msg, size_t msg_cap)
 		put_msg(msg, msg_cap, "UBI 卷标识页回读校验失败");
 		return -1;
 	}
-	if (fw_nth_good_blk(MTD4_UBI_START_BLK, MTD4_UBI_NR_BLKS, 2, &vblk) != 0 ||
+	if (fw_nth_good_blk(MTD7_UBI_START_BLK, MTD7_UBI_NR_BLKS, 2, &vblk) != 0 ||
 	    nand_read_page(vblk, 2, chk) != 0 || bw_memcmp(chk, p.root, 4) != 0) {
 		put_msg(msg, msg_cap, "UBI rootfs 首块数据回读校验失败");
 		return -1;
@@ -576,8 +577,11 @@ static const struct web_part_info g_parts[WEB_MTD_COUNT] = {
 	{ "u-boot",         MTD0_UBOOT_START_BLK,  MTD0_UBOOT_NR_BLKS },
 	{ "others",         MTD1_OTHERS_START_BLK, MTD1_OTHERS_NR_BLKS },
 	{ "parameter-tags", MTD2_PTAG_START_BLK,   MTD2_PTAG_NR_BLKS },
-	{ "kernel",         MTD3_KERNEL_START_BLK, MTD3_KERNEL_NR_BLKS },
-	{ "ubi",            MTD4_UBI_START_BLK,    MTD4_UBI_NR_BLKS },
+	{ "wlan",           MTD3_WLAN_START_BLK,   MTD3_WLAN_NR_BLKS },
+	{ "usercfg",        MTD4_USERCFG_START_BLK, MTD4_USERCFG_NR_BLKS },
+	{ "middle",         MTD5_MIDDLE_START_BLK, MTD5_MIDDLE_NR_BLKS },
+	{ "kernel",         MTD6_KERNEL_START_BLK, MTD6_KERNEL_NR_BLKS },
+	{ "ubi",            MTD7_UBI_START_BLK,    MTD7_UBI_NR_BLKS },
 };
 
 const char *web_mtd_name(int mtd_idx)
@@ -732,7 +736,7 @@ int web_info_json(const char *last_msg, int last_result, char *buf, size_t cap)
 			if (nand_read_page(b0, 0, pg) == 0 && be32_r(pg) == FDT_MAGIC) {
 				uint32_t tot = be32_r(pg + 4);
 				kernel_ok = 1;
-				if (tot > 64U && tot <= MTD3_KERNEL_NR_BLKS * NAND_BLOCK_SIZE)
+				if (tot > 64U && tot <= MTD6_KERNEL_NR_BLKS * NAND_BLOCK_SIZE)
 					fw_bytes = tot;
 			}
 		}
@@ -864,7 +868,7 @@ int web_bootweb_update(const uint8_t *img, size_t len, char *msg, size_t cap)
 	return 0;
 }
 
-/* ==================== Raw partition restore (mtd1 / mtd2 / mtd3) ==================== */
+/* ==================== Raw partition restore (mtd1..mtd6) ==================== */
 
 int web_restore_check(int mtd_idx, size_t len, char *msg, size_t cap)
 {
@@ -877,7 +881,7 @@ int web_restore_check(int mtd_idx, size_t len, char *msg, size_t cap)
 	}
 	if (mtd_idx == WEB_MTD_UBI) {
 		put_msg(msg, cap,
-			"ubi 分区（mtd4，233 MiB）超出上传缓冲上限，请用「刷入固件」上传 sysupgrade.bin 恢复");
+			"ubi 分区（mtd7，217 MiB）超出上传缓冲上限，请用「刷入固件」上传 sysupgrade.bin 恢复");
 		return -1;
 	}
 	if (mtd_idx < 0 || mtd_idx >= WEB_MTD_COUNT) {
@@ -907,8 +911,9 @@ int web_restore_mtd(int mtd_idx, const uint8_t *img, size_t len, char *msg, size
 	start = g_parts[mtd_idx].start_blk;
 	nr = g_parts[mtd_idx].nr_blks;
 	part_sz = nr * NAND_BLOCK_SIZE;
-	/* mtd1 (others) / mtd2 (parameter-tags) are locked by hw.c normally */
-	unlock = (mtd_idx == WEB_MTD_OTHERS || mtd_idx == WEB_MTD_PTAG);
+	/* mtd1..mtd5 (others/parameter-tags/wlan/usercfg/middle) are locked by
+	 * hw.c normally; unlock them only for an explicit raw-partition restore. */
+	unlock = (mtd_idx >= WEB_MTD_OTHERS && mtd_idx <= WEB_MTD_MIDDLE);
 	if (unlock)
 		nand_set_restore_unlock(1);
 	backup_drop_cache();

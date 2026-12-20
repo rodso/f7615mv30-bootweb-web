@@ -4,10 +4,10 @@
  * Endpoints (aligned with ZTE-BootWeb):
  *   GET  /                        full console page (web_html.h)
  *   GET  /api/info                JSON: model, version, firmware/UBI state, partitions
- *   GET  /api/backup?mtd=N        streaming raw partition backup (mtd0..mtd4)
+ *   GET  /api/backup?mtd=N        streaming raw partition backup (mtd0..mtd7)
  *   POST /api/flash | /upload     OpenWrt sysupgrade.bin -> kernel + ubi
  *   POST /api/update_bootweb      webprobe.uImage -> NAND 0x200000
- *   POST /api/restore_mtd?mtd=N   raw backup -> mtd1 / mtd2 / mtd3
+ *   POST /api/restore_mtd?mtd=N   raw backup -> mtd1..mtd6 (kernel included)
  *   POST /api/reboot | /reboot    leave recovery console, boot firmware
  */
 #include "web_recovery.h"
@@ -130,7 +130,7 @@ static void send_arp_reply(struct web_runtime *rt, const uint8_t *f) {
     web_eth_tx(r, sizeof(r));
 }
 
-/* ---- ICMP Echo Reply (so ping 192.168.0.250 works!) ---- */
+/* ---- ICMP Echo Reply (so pinging the recovery console IP works) ---- */
 static void handle_icmp(struct web_runtime *rt, const uint8_t *f, uint32_t len, uint32_t ihl) {
     if (len < 14 + ihl + 8) return;
     const uint8_t *ic = f + 14 + ihl;
@@ -149,11 +149,24 @@ static void handle_icmp(struct web_runtime *rt, const uint8_t *f, uint32_t len, 
     web_eth_tx(r, (14u + tot) < 60u ? 60u : (14u + tot));
 }
 
-/* ---- Minimal DHCP Server (leases 192.168.0.205 to any PC) ----
- * OFF by default: a stray DHCP server on a live LAN pollutes the local
- * network (e.g. the bench subnet 192.168.0.0/24 shared with the dev PC).
- * Only compile it in on request: -DWEB_ENABLE_DHCP_SERVER. */
+/* ---- DHCP Server (OFFER/ACK rt->client_ip on rt->server_ip/24) ----
+ * Enabled by default (WEB_ENABLE_DHCP_SERVER) so a PC connected to the
+ * router LAN gets an address automatically in recovery mode without
+ * needing a static IP in a hard-coded bench subnet. */
 #ifdef WEB_ENABLE_DHCP_SERVER
+static void dhcp_puts_ip(const uint8_t ip[4]) {
+    char b[20]; uint32_t n = 0;
+    for (int i = 0; i < 4; i++) {
+        uint8_t v = ip[i];
+        char t[4]; int k = 0;
+        if (v >= 100) t[k++] = (char)('0' + v / 100);
+        if (v >= 10) t[k++] = (char)('0' + (v / 10) % 10);
+        t[k++] = (char)('0' + v % 10);
+        { int j; for (j = 0; j < k; j++) b[n++] = t[j]; }
+        if (i < 3) b[n++] = '.';
+    }
+    b[n] = 0; web_puts(b);
+}
 static void send_udp(struct web_runtime *rt, const uint8_t *dmac, const uint8_t *dip,
                      uint16_t sp, uint16_t dp, const uint8_t *p, uint32_t n) {
     uint8_t f[600];
@@ -174,6 +187,7 @@ static void send_udp(struct web_runtime *rt, const uint8_t *dmac, const uint8_t 
 static void handle_dhcp(struct web_runtime *rt, const uint8_t *p, uint32_t n) {
     if (n < 241 || p[0] != 1 || be32(p + 236) != 0x63825363u) return;
     uint8_t msg_type = 0;
+    uint32_t req_ip = 0;
     uint32_t i = 240;
     while (i < n) {
         uint8_t code = p[i++];
@@ -183,10 +197,38 @@ static void handle_dhcp(struct web_runtime *rt, const uint8_t *p, uint32_t n) {
         uint8_t olen = p[i++];
         if (i + olen > n) return;
         if (code == 53 && olen == 1) msg_type = p[i];
+        if (code == 50 && olen == 4) req_ip = be32(p + i); /* requested IP */
         i += olen;
     }
     if (msg_type != 1 && msg_type != 3) return; /* DISCOVER or REQUEST */
     uint8_t rtype = (msg_type == 1) ? 2 : 5;    /* OFFER or ACK */
+    if (msg_type == 3) {
+        /* REQUEST: only ack the lease we actually offer, NAK anything else */
+        uint32_t want = req_ip ? req_ip : be32(p + 12); /* option 50 or ciaddr */
+        if (want != 0 && want != be32(rt->client_ip)) {
+            uint8_t r[300];
+            static const uint8_t bmac[6] = {255,255,255,255,255,255};
+            static const uint8_t bip[4]  = {255,255,255,255};
+            n_zero(r, sizeof(r));
+            r[0] = 2; r[1] = 1; r[2] = 6;
+            n_cp(r + 4, p + 4, 4); put16(r + 10, 0x8000);
+            n_cp(r + 28, p + 28, 16);
+            put32(r + 236, 0x63825363u);
+            uint32_t k = 240;
+            r[k++] = 53; r[k++] = 1; r[k++] = 6; /* DHCPNAK */
+            r[k++] = 54; r[k++] = 4; n_cp(r + k, rt->server_ip, 4); k += 4;
+            r[k++] = 255;
+            send_udp(rt, bmac, bip, 67, 68, r, 300);
+            web_puts("[WEB] DHCP NAK (requested ");
+            {
+                uint8_t wip[4] = { (uint8_t)(want >> 24), (uint8_t)(want >> 16),
+                                   (uint8_t)(want >> 8), (uint8_t)want };
+                dhcp_puts_ip(wip);
+            }
+            web_puts(")\n");
+            return;
+        }
+    }
     uint8_t r[300];
     static const uint8_t bmac[6] = {255,255,255,255,255,255};
     static const uint8_t bip[4]  = {255,255,255,255};
@@ -201,11 +243,17 @@ static void handle_dhcp(struct web_runtime *rt, const uint8_t *p, uint32_t n) {
     r[k++] = 53; r[k++] = 1; r[k++] = rtype;
     r[k++] = 54; r[k++] = 4; n_cp(r + k, rt->server_ip, 4); k += 4;
     r[k++] = 1;  r[k++] = 4; n_cp(r + k, rt->netmask, 4);   k += 4;
-    r[k++] = 3;  r[k++] = 4; n_cp(r + k, rt->server_ip, 4); k += 4;
+    r[k++] = 3;  r[k++] = 4; n_cp(r + k, rt->server_ip, 4); k += 4; /* router */
+    r[k++] = 6;  r[k++] = 4; n_cp(r + k, rt->server_ip, 4); k += 4; /* DNS */
     r[k++] = 51; r[k++] = 4; put32(r + k, 3600u);           k += 4;
+    r[k++] = 28; r[k++] = 4; r[k] = 255; r[k+1] = 255; r[k+2] = 255; r[k+3] = 255; k += 4;
     r[k++] = 255;
     send_udp(rt, bmac, bip, 67, 68, r, sizeof(r));
-    if (rtype == 5) web_puts("[WEB] DHCP ACK -> 192.168.0.205 (3600s)\n");
+    if (rtype == 5) {
+        web_puts("[WEB] DHCP ACK -> ");
+        dhcp_puts_ip(rt->client_ip);
+        web_puts(" (3600s)\n");
+    }
 }
 #endif /* WEB_ENABLE_DHCP_SERVER */
 
@@ -764,7 +812,7 @@ void web_net_rx(struct web_runtime *rt, const uint8_t *frame, uint32_t len, uint
     uint32_t ihl = (uint32_t)(frame[14] & 0x0fu) * 4u;
     if (ihl < 20 || len < 14 + ihl) return;
     uint8_t proto = frame[23];
-    if (proto == 17) { /* UDP: DHCP server is compiled out unless WEB_ENABLE_DHCP_SERVER */
+    if (proto == 17) { /* UDP: DHCP server */
 #ifdef WEB_ENABLE_DHCP_SERVER
         if (len < 14 + ihl + 8) return;
         uint16_t dport = be16(frame + 14 + ihl + 2);

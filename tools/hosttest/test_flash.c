@@ -60,7 +60,7 @@ static int fake_writable(uint32_t block)
 	if (block >= 16u && block < 19u) return 1;                 /* BootWeb self-update */
 	if (block >= ENV_START_BLK && block < ENV_START_BLK + ENV_NR_BLKS) return 1;
 	if (g_unlock && block >= MTD1_OTHERS_START_BLK &&
-	    block < MTD2_PTAG_START_BLK + MTD2_PTAG_NR_BLKS) return 1;
+	    block < MTD6_KERNEL_START_BLK) return 1;
 	if (block >= MTD3_KERNEL_START_BLK && block < MTD3_KERNEL_START_BLK + MTD3_KERNEL_NR_BLKS) return 1;
 	if (block >= MTD4_UBI_START_BLK && block < MTD4_UBI_START_BLK + MTD4_UBI_NR_BLKS) return 1;
 	return 0;
@@ -134,7 +134,7 @@ static size_t build_uimage(uint8_t *img, size_t payload_len, const uint8_t *payl
 	return 64 + payload_len;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	char msg[256];
 	uint32_t sz = 0;
@@ -154,15 +154,15 @@ int main(void)
 
 	/* --- backup map skips bad blocks --- */
 	CHECK(web_backup_prepare(WEB_MTD_UBI, &sz) == 0, "backup prepare ubi");
-	CHECK(sz == (1864u - 3u) * NAND_BLOCK_SIZE, "ubi backup size skips 3 bad blocks");
+	CHECK(sz == (MTD7_UBI_NR_BLKS - 2u) * NAND_BLOCK_SIZE, "ubi backup size skips bad blocks in ubi");
 	{
 		uint8_t buf[300];
-		/* logical block 116 (0-based) must map to physical block 300+1=301 */
-		uint32_t lidx = 300u - MTD4_UBI_START_BLK; /* physical 300 is first bad in ubi */
+		/* logical block after physical block 500 (first bad inside ubi) must map to 501 */
+		uint32_t lidx = 500u - MTD7_UBI_START_BLK; /* physical 500 is first bad in ubi */
 		uint32_t off = lidx * NAND_BLOCK_SIZE + 100u;
 		web_backup_read(WEB_MTD_UBI, off, buf, sizeof(buf));
 		int found = 0;
-		uint32_t phys = MTD4_UBI_START_BLK + lidx + 1u; /* skip bad block 300 */
+		uint32_t phys = MTD7_UBI_START_BLK + lidx + 1u; /* skip bad block 500 */
 		for (uint32_t i = 0; i < sizeof(buf); i++) {
 			uint32_t pg = (100u + i) / NAND_PAGE_SIZE;
 			uint32_t in = (100u + i) % NAND_PAGE_SIZE;
@@ -281,22 +281,47 @@ int main(void)
 	{
 		static uint8_t data[1024];
 		CHECK(web_restore_check(WEB_MTD_UBOOT, sizeof(data), msg, sizeof(msg)) != 0, "mtd0 restore refused");
-		CHECK(web_restore_check(WEB_MTD_UBI, sizeof(data), msg, sizeof(msg)) != 0, "mtd4 restore refused");
+		CHECK(web_restore_check(WEB_MTD_UBI, sizeof(data), msg, sizeof(msg)) != 0, "mtd7 restore refused");
 		CHECK(web_restore_check(WEB_MTD_OTHERS, 0, msg, sizeof(msg)) != 0, "zero length refused");
 		CHECK(web_restore_check(WEB_MTD_OTHERS, 2 * 1024 * 1024 + 1, msg, sizeof(msg)) != 0, "oversize refused");
 		CHECK(web_fw_check(data, sizeof(data), msg, sizeof(msg)) != 0, "garbage sysupgrade rejected");
 		printf("   fw_check msg: %s\n", msg);
 	}
 
-	/* --- restore mtd3 kernel partial --- */
+	/* --- restore mtd6 kernel partial --- */
 	{
 		static uint8_t data[1024 * 1024];
 		for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)(i * 11u + 7u);
-		CHECK(web_restore_mtd(WEB_MTD_KERNEL, data, sizeof(data), msg, sizeof(msg)) == 0, "restore mtd3 partial succeeds");
+		CHECK(web_restore_mtd(WEB_MTD_KERNEL, data, sizeof(data), msg, sizeof(msg)) == 0, "restore mtd6 kernel partial succeeds");
 		uint8_t buf[32];
 		web_backup_read(WEB_MTD_KERNEL, 1024 * 1024 - 16, buf, 32);
 		CHECK(memcmp(buf, data + 1024 * 1024 - 16, 16) == 0 &&
 		      buf[16] == 0xff && buf[17] == 0xff, "mtd3 data + erase remainder");
+	}
+
+	/* --- optional: validate a real sysupgrade.bin passed on the command line --- */
+	if (argc > 1) {
+		FILE *f = fopen(argv[1], "rb");
+		if (!f) {
+			printf("FAIL: cannot open %s\n", argv[1]);
+			g_fail++;
+		} else {
+			fseek(f, 0, SEEK_END);
+			long n = ftell(f);
+			fseek(f, 0, SEEK_SET);
+			uint8_t *buf = (uint8_t *)malloc((size_t)n);
+			if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) {
+				printf("FAIL: read %s\n", argv[1]);
+				g_fail++;
+			} else {
+				msg[0] = 0;
+				CHECK(web_fw_check(buf, (size_t)n, msg, sizeof(msg)) == 0,
+				      "real sysupgrade.bin accepted");
+				printf("   fw_check: %s\n", msg);
+			}
+			free(buf);
+			fclose(f);
+		}
 	}
 
 	printf(g_fail ? "\nRESULT: %d FAILURE(S)\n" : "\nRESULT: ALL PASSED\n", g_fail);

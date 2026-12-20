@@ -9,12 +9,14 @@
   Usage:
     pwsh -File build.ps1
     pwsh -File build.ps1 -Zig C:\zig\zig.exe -Python C:\Python313\python.exe
-    pwsh -File build.ps1 -DhcpServer        # also compile the (LAN-polluting) DHCP server
+    pwsh -File build.ps1 -Zig C:\zig\zig.exe -Python C:\Python313\python.exe -NoDhcp   # DHCP server OFF
+  DHCP server is ON by default (WEB_ENABLE_DHCP_SERVER in web_recovery.h).
 #>
 param(
     [string]$Zig = $env:ZIG,
     [string]$Python = $env:PYTHON,
-    [switch]$DhcpServer
+    [switch]$DhcpServer,
+    [switch]$NoDhcp
 )
 $ErrorActionPreference = "Stop"
 if (-not $Zig)    { $Zig = "zig" }
@@ -45,7 +47,7 @@ $flags = @("cc","-target","aarch64-freestanding-none","-std=c11","-Os","-ffreest
   (Join-Path $root "web\web_f7615_main.c"), (Join-Path $root "web\web_net.c"),
   (Join-Path $root "web\web_flash_f7615.c"),
   "-o", $elf)
-if ($DhcpServer) { $flags += "-DWEB_ENABLE_DHCP_SERVER" }
+if ($NoDhcp) { $flags += "-DNO_DHCP_SERVER" }
 
 Write-Output "Compiling $elf with zig ..."
 & $Zig @flags

@@ -55,14 +55,31 @@ struct sr74_slot_geom {
 #define WEB_UPLOAD_BUF_ADDR   0x90000000ull
 #define WEB_UPLOAD_BUF_CAP    (80u * 1024u * 1024u) /* 80 MiB */
 
-/* F7615MV30 flash layout (ZY, 5 partitions, matches /proc/mtd) */
+/* F7615MV30 flash layout (ZWRT standard, 8 partitions, matches /proc/mtd) */
 #define WEB_MTD_UBOOT   0
 #define WEB_MTD_OTHERS  1
 #define WEB_MTD_PTAG    2
-#define WEB_MTD_KERNEL  3
-#define WEB_MTD_UBI     4
-#define WEB_MTD_COUNT   5
+#define WEB_MTD_WLAN    3
+#define WEB_MTD_USERCFG 4
+#define WEB_MTD_MIDDLE  5
+#define WEB_MTD_KERNEL  6
+#define WEB_MTD_UBI     7
+#define WEB_MTD_COUNT   8
 #define WEB_BOOTWEB_MAX_UIMAGE_SIZE 0x40000u /* 256 KiB, matches U-Boot nand read */
+
+/* Recovery console network defaults (dedicated /24, DHCP server enabled).
+ * The console runs only in recovery mode, so this does not affect the
+ * firmware's own LAN configuration. */
+#define WEB_DEFAULT_SERVER_MAC { 0x00, 0x29, 0x47, 0x00, 0x00, 0x32 }
+#define WEB_DEFAULT_SERVER_IP  { 192, 168, 66, 1 }
+#define WEB_DEFAULT_CLIENT_IP  { 192, 168, 66, 100 }
+#define WEB_DEFAULT_NETMASK    { 255, 255, 255, 0 }
+
+/* DHCP server is ON by default in the recovery console (pass
+ * NO_DHCP_SERVER to build without it, or -DhcpServer is harmless). */
+#if !defined(WEB_ENABLE_DHCP_SERVER) && !defined(NO_DHCP_SERVER)
+#define WEB_ENABLE_DHCP_SERVER 1
+#endif
 
 /* Action requested by HTTP handler, executed after HTTP response is flushed */
 enum web_pending_action {
@@ -121,7 +138,7 @@ int web_info_json(const char *last_msg, int last_result, char *buf, size_t cap);
 /* BootWeb self-update (uImage -> NAND 0x200000) */
 int web_bootweb_check(const uint8_t *img, size_t len, char *msg, size_t cap); /* validate only */
 int web_bootweb_update(const uint8_t *img, size_t len, char *msg, size_t cap);
-/* Raw partition restore (mtd1 others / mtd2 parameter-tags / mtd3 kernel) */
+/* Raw partition restore (mtd1..mtd5 + mtd6 kernel) */
 int web_restore_check(int mtd_idx, size_t len, char *msg, size_t cap); /* validate target only */
 int web_restore_mtd(int mtd_idx, const uint8_t *img, size_t len, char *msg, size_t cap);
 
